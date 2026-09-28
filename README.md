@@ -78,7 +78,7 @@ $env:GEMINI_API_KEY="your_key_here"
 export GEMINI_API_KEY="your_key_here"
 
 # 3. Run
-git clone https://github.com/TaklaXBR/tele-shell.git
+git clone https://github.com/Iam-jayant/tele-shell.git
 cd tele-shell
 python teleshell.py
 ```
