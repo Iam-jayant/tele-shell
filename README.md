@@ -1,4 +1,4 @@
-# Tele-Shell v9.2.0
+# Tele-Shell v9.3.0
 ### An autonomous AI agent that turns natural-language intent into terminal execution.
 
 ![Python](https://img.shields.io/badge/Python-3.8%2B-blue?style=for-the-badge&logo=python)
@@ -58,7 +58,7 @@ Initialize a background system monitor: `--watch if CPU usage is over 90%`. Tele
 If initialized with `--force`, the agent will automatically switch to `fixer` mode and attempt to resolve the issue autonomously upon trigger.
 
 ### 6. E2E Encrypted P2P Terminal Sharing
-Run `share start` via Tele-Shell's P2P network, and another node can connect via `share connect IP`. The terminals are linked with end-to-end encryption, allowing collaborative troubleshooting where remote commands are supervised and executed securely.
+Run `share start` via Tele-Shell's P2P network, and another node can connect via `share connect IP`. Every helper must present the host's one-time authentication code (8 characters, CSPRNG-generated), and helpers that keep failing are temporarily banned. With `share encrypt on` on both sides (same key), every message, command and file chunk is wrapped in authenticated Fernet encryption (AES + HMAC); peers without the key can neither read nor forge traffic. Remote commands are always held for the host's approval.
 
 ### 7. Ultimate Privacy: Local Mode
 Run `switch offline` to download and initialize the Microsoft Phi-2 model. This runs entirely on your local machine, ensuring a 100% air-gapped privacy mode, though with reduced reasoning capabilities compared to cloud-hosted models.
@@ -68,21 +68,25 @@ Run `switch offline` to download and initialize the Microsoft Phi-2 model. This 
 ## Quick Install
 
 ```bash
-# 1. Install Dependencies
-pip install google-generativeai colorama psutil posthog pyautogui keyboard requests beautifulsoup4
-
-# 2. Set API Key
-# For Windows (PowerShell):
-$env:GEMINI_API_KEY="your_key_here"
-# For Linux/macOS (Bash):
-export GEMINI_API_KEY="your_key_here"
-
-# 3. Run
+# 1. Clone
 git clone https://github.com/Iam-jayant/tele-shell.git
 cd tele-shell
+
+# 2. Install dependencies
+pip install -r requirements.txt
+# Optional, for the local offline model (several GB):
+pip install -r requirements-offline.txt
+
+# 3. Add your Gemini API key
+cp .env.example .env        # then put your key in .env
+
+# 4. Run
 python teleshell.py
 ```
-*Optional: `pip install cryptography` (P2P Encryption), `chromadb` (Long-term Memory)*
+
+Run the test suite with `pip install -r requirements-dev.txt` then `python -m pytest tests`.
+
+The interface is a monochrome terminal UI: a welcome card, a boxed prompt with a live status line, a permission box before anything runs, and Byte, a small pixel pet whose mood follows how your session is going (`/pet`). Type `/help` for every command.
 
 ---
 
@@ -92,7 +96,7 @@ python teleshell.py
 | :--- | :--- | :--- |
 | **Autonomy** | `[your request] --auto` | Fully autonomous loop until task completion. |
 | **Safety** | `undo` | Revert the last file modification made by the agent. |
-| | `--safe` / `--show` | Ask for permission before every action / Preview mode. |
+| | `--safe` / `--show` / `--force` | Block dangerous commands / Preview only / Skip the confirmation prompt. |
 | **Sentinel** | `sentinel status` / `on/off` | View risk metrics and health score. |
 | | `sentinel report` | Generate a detailed markdown security report. |
 | **Watch** | `--watch <condition>` | Create a background system monitor. |
@@ -106,6 +110,6 @@ python teleshell.py
 
 I built Tele-Shell with user privacy and security at its core. While the system collects anonymous telemetry (like success rates and error counts) to help me improve the agent's logic, I never collect your code, file contents, command text, or any personal data. My only goal is to build a reliable tool, not to sell or distribute your information.
 
-If you prefer to operate entirely off the grid, you can disable this telemetry at any time by running: `telemetry off`
+If you prefer to operate entirely off the grid, you can disable this telemetry at any time by running: `telemetry off`. Telemetry is never sent while offline mode is active.
 
 **Made with ❤️ by Jayant**

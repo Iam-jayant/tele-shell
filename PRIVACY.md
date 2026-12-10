@@ -59,6 +59,8 @@ We **NEVER** collect:
 
 ### Telemetry is ENABLED by default
 
+Telemetry is automatically suppressed while offline mode (`switch offline`) is active.
+
 When you first start Tele-Shell, telemetry is **enabled by default**. You have full control:
 
 ### Disable Telemetry Completely
