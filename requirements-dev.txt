@@ -1,0 +1,4 @@
+# Test tooling
+-r requirements.txt
+pytest
+pyte

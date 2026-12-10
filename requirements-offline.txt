@@ -1,0 +1,5 @@
+# Optional: local offline model (Phi-2, several GB). Only needed for 'switch offline'.
+-r requirements.txt
+transformers
+torch
+accelerate

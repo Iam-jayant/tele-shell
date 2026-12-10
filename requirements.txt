@@ -1,18 +1,23 @@
+# Core
 google-generativeai
+python-dotenv
 colorama
+prompt_toolkit
 psutil
+posthog
+
+# Web research
 requests
 beautifulsoup4
-duckduckgo-search
+ddgs
+
+# GUI automation & vision
 Pillow
 pyautogui
 keyboard
-websocket-client
-transformers
-torch
-accelerate
-chromadb
-posthog
-ddgs
+
+# P2P end-to-end encryption
 cryptography
-python-dotenv
+
+# Long-term semantic memory (optional - falls back to JSON)
+chromadb

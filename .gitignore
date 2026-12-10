@@ -211,3 +211,9 @@ __marimo__/
 .teleshell_chromadb/
 .teleshell_memory.json
 .teleshell_telemetry_id
+.teleshell_offline_model/
+.teleshell_p2p_encrypt
+.teleshell_p2p_name
+.teleshell_report_*.md
+.sentinel_lessons.json
+.tele_pending_task.txt
