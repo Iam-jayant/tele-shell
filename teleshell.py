@@ -5,7 +5,7 @@ try:
 except ImportError:
     pass
 import sys
-if sys.stdout.encoding.lower() != 'utf-8':
+if (sys.stdout.encoding or '').lower() != 'utf-8':
     try:
         sys.stdout.reconfigure(encoding='utf-8')
     except Exception:
@@ -17,30 +17,33 @@ import json
 import platform
 import threading
 import re
-import queue
 try:
     import keyboard
 except ImportError:
     keyboard = None
 import locale
-from pathlib import Path
-from typing import Dict, List, Optional, Any
+import shutil
+import uuid
+from typing import Dict, Optional, Any
 
 SYSTEM_ENCODING = locale.getpreferredencoding(False)
 
 import google.generativeai as genai
-from colorama import init, Fore, Style
+from colorama import just_fix_windows_console, Fore, Style
 
 from gui_automation import GUIAutomationBridge, PYAUTOGUI_AVAILABLE
 from p2p_sharing import P2PTerminalSharing
 from offline_telemetry import OfflineModelManager, TelemetryManager
 from research_image import WebResearchEngine, ImageAnalyzer, DDGS_AVAILABLE, REQUESTS_AVAILABLE, BS4_AVAILABLE, SUPPORTED_IMAGE_FORMATS
-from sentinel import Sentinel, get_sentinel, ThreatLevel
+from sentinel import Sentinel, get_sentinel
+import ui
 
-init(autoreset=True)
+just_fix_windows_console()
+ui.apply_monochrome_theme()
 
-GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', "Or Enter API Key Here")
-genai.configure(api_key=GEMINI_API_KEY)
+GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '').strip()
+if GEMINI_API_KEY:
+    genai.configure(api_key=GEMINI_API_KEY)
 
 MEMORY_FILE = ".teleshell_memory.json"
 CHROMA_DB_PATH = ".teleshell_chromadb"
@@ -76,19 +79,12 @@ def extract_json_from_text(text: str) -> Optional[Dict]:
     return None
 
 
-SAFETY_SETTINGS = [
-    {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
-    {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
-    {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
-    {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
-]
-
 DANGEROUS_COMMANDS = [
-    'rm -rf', 'sudo rm', 'del /f', 'format', 'reboot', 'shutdown',
+    'rm -rf', 'sudo rm', 'del /f', 'Format-Volume', 'reboot', 'shutdown',
     'init 0', 'init 6', 'poweroff', 'halt', 'dd if=', 'mkfs',
     ':(){:|:&};:', 'chmod -R 777 /', 'chown -R', '> /dev/sda',
     'mv /* ', 'rm -r /', 'sudo dd', 'fdisk', 'wipefs',
-    'Remove-Item', 'IEX', 'Invoke-Expression', 'Invoke-WebRequest',
+    'Remove-Item', 'Invoke-Expression', 'Invoke-WebRequest',
     'erase', 'rd /s', 'deltree', 'rmdir /s',
     'find / -delete', 'find . -delete', 'xargs rm',
     'reg add', 'reg delete', 'sc delete', 'sc stop',
@@ -105,11 +101,12 @@ DANGEROUS_PATTERNS = [
     r'rm\s+-r',
     r'del\s+/[fqs]',
     r':\s*\(\s*\)\s*\{',
-    r'IEX\s*[\(\[]',
+    r'\biex\b',
+    r'(^|[\s;&|])format(\.com)?\s+[a-z]:',
     r'Invoke-Expression',
     r'Remove-Item.*-Recurse',
     r'Remove-Item.*-Force',
-    r'>\s*/dev/',
+    r'>\s*/dev/(?!null\b)',
     r'>\s*\\\\',
     r'\|\s*rm',
     r'\|\s*del',
@@ -119,7 +116,7 @@ DANGEROUS_PATTERNS = [
     r'-enc\s+',
     r'powershell.*-e\s+',
     r'cmd.*/c.*del',
-    r'cmd.*/c.*format',
+    r'cmd.*/c.*\bformat\s+[a-z]:',
 ]
 
 TERMINAL_CAPABILITIES = {
@@ -396,7 +393,7 @@ class ChromaMemoryManager:
         self.json_manager.add_conversation(role, message)
         if self.use_chromadb and self.collection:
             try:
-                doc_id = f"{role}_{timestamp}"
+                doc_id = f"{role}_{timestamp}_{uuid.uuid4().hex[:8]}"
                 self.collection.add(
                     documents=[message[:1000]],
                     metadatas=[{"role": role, "timestamp": timestamp, "full_message": message[:2000]}],
@@ -406,20 +403,23 @@ class ChromaMemoryManager:
                 print(f"{Fore.YELLOW}⚠️ ChromaDB add error: {e}{Style.RESET_ALL}")
     
     def get_recent_history(self, count=5):
-        if self.use_chromadb and self.collection:
-            try:
-                results = self.collection.get(limit=count, include=["metadatas", "documents"])
-                history = []
-                for i, metadata in enumerate(results["metadatas"]):
-                    history.append({
-                        "role": metadata["role"],
-                        "message": metadata.get("full_message", results["documents"][i]),
-                        "timestamp": metadata["timestamp"]
-                    })
-                return sorted(history, key=lambda x: x["timestamp"])[-count:]
-            except Exception as e:
-                print(f"{Fore.YELLOW}⚠️ ChromaDB query error: {e}{Style.RESET_ALL}")
+        # The JSON store is written in step with ChromaDB and keeps insertion order, so it is
+        # the reliable source for "most recent" turns. ChromaDB is used for semantic search.
         return self.json_manager.get_recent_history(count)
+
+    def clear_history(self):
+        """Clear conversation history from both the JSON store and ChromaDB."""
+        self.json_manager.memory["conversation_history"] = []
+        self.json_manager.save_memory()
+        if self.use_chromadb and self.chroma_client:
+            try:
+                self.chroma_client.delete_collection(CHROMA_COLLECTION_NAME)
+                self.collection = self.chroma_client.get_or_create_collection(
+                    name=CHROMA_COLLECTION_NAME,
+                    metadata={"description": "TeleShell conversation memory"}
+                )
+            except Exception as e:
+                print(f"{Fore.YELLOW}⚠️ ChromaDB clear error: {e}{Style.RESET_ALL}")
     
     def search_memory(self, query, n_results=3):
         if self.use_chromadb and self.collection:
@@ -505,7 +505,7 @@ class ModeManager:
 - OUTPUT MINIMAL JSON. Format: {"understanding":"brief","actions":[...],"response":"1 word"}
 - NO <thinking> tags.
 - ONE action only (chain commands with && or ; if needed).
-- Example: {"understanding":"Delete logs","actions":[{"type":"command","details":{"shell":"cmd","content":"del *.log","encoding":"cp1254"}}],"response":"Done"}
+- Example: {"understanding":"Delete logs","actions":[{"type":"command","details":{"shell":"cmd","content":"del *.log"}}],"response":"Done"}
 """
         },
         "fixer": {
@@ -672,7 +672,10 @@ class AITools:
                     return {"success": False, "error": "Cygwin not found"}
                 result = _run([bash, '-c', command])
             elif shell_type in ['bash', 'sh', 'zsh', 'fish', 'ksh', 'tcsh', 'dash']:
-                result = _run(command, use_shell=True, executable=f'/bin/{shell_type}')
+                shell_path = shutil.which(shell_type)
+                if not shell_path:
+                    return {"success": False, "error": f"Shell not found: {shell_type}"}
+                result = _run([shell_path, '-c', command])
             else:
                 result = _run(command, use_shell=True)
             
@@ -948,7 +951,7 @@ class AIBrain:
                 intents['image_path'] = match.group(0)
                 break
         
-        if self.offline_mode or not self.model:
+        if self.offline_mode or not self.model or not GEMINI_API_KEY:
             return intents
         
         if self._p2p_sharing and self._p2p_sharing.is_connected:
@@ -989,7 +992,8 @@ ACTIONS:
 If NOT a P2P command, set is_p2p_command to false.'''
 
             try:
-                response = self.model.generate_content(p2p_prompt)
+                with ui.thinking("Reading the room"):
+                    response = self.model.generate_content(p2p_prompt)
                 text = response.text
                 start = text.find('{')
                 end = text.rfind('}') + 1
@@ -1010,7 +1014,8 @@ If NOT a P2P command, set is_p2p_command to false.'''
         
         try:
             intent_prompt = f'Analyze: "{user_message}"\nReturn JSON: {{"needs_research": bool, "needs_gui": bool, "needs_hybrid": bool}}\nRules: needs_research=user asks current info/versions; needs_gui=clicking UI; needs_hybrid=both terminal+GUI'
-            response = self.model.generate_content(intent_prompt)
+            with ui.thinking("Reading the room"):
+                response = self.model.generate_content(intent_prompt)
             text = response.text
             start = text.find('{')
             end = text.rfind('}') + 1
@@ -1055,7 +1060,8 @@ Return a JSON plan:
 
 If the task can be done entirely with terminal, set needs_gui to false.'''
         try:
-            response = self.model.generate_content(plan_prompt)
+            with ui.thinking("Planning"):
+                response = self.model.generate_content(plan_prompt)
             text = response.text
             start = text.find('{')
             if start >= 0:
@@ -1094,16 +1100,16 @@ If the task can be done entirely with terminal, set needs_gui to false.'''
             try:
                 if step_type == 'terminal':
                     command = step.get('action', '')
+                    blocked = None
                     if safe_mode:
-                        for dangerous in DANGEROUS_COMMANDS:
-                            if dangerous.lower() in command.lower():
-                                print(f"{Fore.RED}BLOCKED{Style.RESET_ALL}")
-                                result = {"success": False, "error": f"Blocked: {dangerous}"}
-                                results.append(result)
-                                continue
-                    result = self.tools.run_command({'content': command, 'shell': step.get('shell', 'cmd'), 'encoding': step.get('encoding') or SYSTEM_ENCODING})
-                    if result.get('success') and self.telemetry:
-                        self.telemetry.track_interface_preference(is_gui=False)
+                        blocked = self._check_dangerous_commands([{'type': 'command', 'details': {'content': command}}])
+                    if blocked:
+                        result = {"success": False, "error": f"Blocked by safe mode: {blocked}"}
+                    else:
+                        default_shell = 'cmd' if os.name == 'nt' else 'sh'
+                        result = self.tools.run_command({'content': command, 'shell': step.get('shell', default_shell), 'encoding': step.get('encoding') or SYSTEM_ENCODING})
+                        if result.get('success') and self.telemetry:
+                            self.telemetry.track_interface_preference(is_gui=False)
                 elif step_type == 'gui':
                     if not self.gui_bridge or not self.gui_bridge.is_available():
                         print(f"{Fore.YELLOW}SKIPPED (GUI not available){Style.RESET_ALL}")
@@ -1162,14 +1168,21 @@ If the task can be done entirely with terminal, set needs_gui to false.'''
         self._task_context.clear()
         return {"success": success_count == total, "results": results, "success_count": success_count, "total": total}
     
-    def _create_model(self):
+    def _create_model(self, mode=None):
         if self.offline_mode:
             return None
-        mode_config = ModeManager.get_mode_config(self.current_mode)
-        temperature = mode_config["temperature"]
-        if self.current_mode == "lightning":
-            temperature = 0.0
-        return genai.GenerativeModel(mode_config["model"], generation_config={"temperature": temperature})
+        mode_config = ModeManager.get_mode_config(mode or self.current_mode)
+        generation_config = {"temperature": mode_config["temperature"]}
+        for key in ("max_output_tokens", "top_p", "top_k"):
+            if key in mode_config:
+                generation_config[key] = mode_config[key]
+        return genai.GenerativeModel(mode_config["model"], generation_config=generation_config)
+
+    def _model_for_active_mode(self):
+        """Return the model for the active mode (a temporary per-command mode gets its own model)."""
+        if self.temp_mode and self.temp_mode != self.current_mode:
+            return self._create_model(self.temp_mode)
+        return self.model
     
     def switch_to_offline(self):
         print(f"\n{Fore.CYAN}Switching to OFFLINE mode...{Style.RESET_ALL}")
@@ -1250,31 +1263,25 @@ If the task can be done entirely with terminal, set needs_gui to false.'''
         shells = []
         if os.name == 'nt':
             shells.extend(['cmd', 'powershell'])
-            if subprocess.run(['where', 'pwsh'], capture_output=True, shell=True).returncode == 0:
+            if shutil.which('pwsh'):
                 shells.append('pwsh')
             for path in GIT_BASH_PATHS:
                 if os.path.exists(path):
                     shells.append('git-bash')
                     break
-            if subprocess.run(['where', 'wsl'], capture_output=True, shell=True).returncode == 0:
+            if shutil.which('wsl'):
                 shells.append('wsl')
             if any(os.path.exists(p) for p in CYGWIN_PATHS):
                 shells.append('cygwin')
         else:
             shells.extend(['bash', 'sh'])
-            shells_to_check = ['zsh', 'fish', 'ksh', 'tcsh', 'dash']
-            for shell in shells_to_check:
-                try:
-                    if subprocess.run(['which', shell], capture_output=True, shell=True).returncode == 0:
-                        shells.append(shell)
-                except:
-                    pass
+            for shell in ['zsh', 'fish', 'ksh', 'tcsh', 'dash']:
+                if shutil.which(shell):
+                    shells.append(shell)
         return shells
 
     
     def think_and_act(self, user_message, retry_context=None, force_execute=False, safe_mode=False, show_only=False, retry_count=0):
-        if self.temp_mode and not retry_context:
-            self.temp_mode = None
         if retry_context is None:
             self.memory.add_conversation("user", user_message)
         if retry_context:
@@ -1297,25 +1304,33 @@ REMEMBER: System has {len(self.context['available_shells'])} different shells: {
         else:
             system_instruction = self._build_system_instruction(user_message, safe_mode)
         try:
+            if not self.offline_mode and not GEMINI_API_KEY:
+                ui.error("GEMINI_API_KEY is not set. Add it to .env (see .env.example) or run 'switch offline'.")
+                return {"success": False, "error": "GEMINI_API_KEY not set"}
             if self.offline_mode:
                 active_mode = self._get_active_mode()
                 mode_config = ModeManager.get_mode_config(active_mode)
                 mode_temperature = mode_config.get("temperature", 0.7)
                 if mode_temperature <= 0.0:
                     mode_temperature = 0.1
-                response_text = self.offline_model.generate(system_instruction, max_length=1024, temperature=mode_temperature)
+                with ui.thinking():
+                    response_text = self.offline_model.generate(system_instruction, max_length=1024, temperature=mode_temperature)
             else:
-                response = self.model.generate_content(system_instruction)
-                response_text = response.text
+                with ui.thinking():
+                    response = self._model_for_active_mode().generate_content(system_instruction)
+                    response_text = response.text
             return self._process_ai_response(response_text, user_message, retry_count=retry_count, force_execute=force_execute, safe_mode=safe_mode, show_only=show_only)
         except Exception as e:
             return self._handle_error(e, user_message)
         finally:
-            if self.telemetry and retry_count == 0:
-                active_mode = self._get_active_mode()
-                self.telemetry.track_mode_preference(active_mode)
-                self.telemetry.track_model_usage(self.offline_mode)
-                self.telemetry.track_thinking_usage(self.thinking_enabled)
+            if retry_count == 0:
+                if self.telemetry:
+                    active_mode = self._get_active_mode()
+                    self.telemetry.track_mode_preference(active_mode)
+                    self.telemetry.track_model_usage(self.offline_mode)
+                    self.telemetry.track_thinking_usage(self.thinking_enabled)
+                # A per-command mode lasts for exactly one request (including its retries)
+                self.temp_mode = None
     
     def _build_system_instruction(self, main_content, safe_mode=False):
         if self.offline_mode:
@@ -1339,9 +1354,9 @@ Output:'''
 Example 1:
 User: list files
 JSON: {{"understanding": "list files", "actions": [{{"type": "command", "description": "list files", "details": {{"shell": "cmd", "content": "dir"}}}}], "response": "Listing files."}}
-Example 2 (Turkish):
-User: masaustu ne notlar.txt olustur
-JSON: {{"understanding": "create file", "actions": [{{"type": "file", "description": "create file", "details": {{"path": "Desktop/notlar.txt", "content": "", "encoding": "utf-8"}}}}], "response": "Dosya olusturuldu."}}
+Example 2:
+User: create notes.txt on the desktop
+JSON: {{"understanding": "create file", "actions": [{{"type": "file", "description": "create file", "details": {{"path": "Desktop/notes.txt", "content": "", "encoding": "utf-8"}}}}], "response": "File created."}}
 Current Task:
 User: {main_content}
 JSON:'''
@@ -1465,38 +1480,38 @@ START!'''
                 thinking_start = ai_text.find("<thinking>") + 10
                 thinking_end = ai_text.find("</thinking>")
                 thinking_content = ai_text[thinking_start:thinking_end].strip()
-                print(f"\n{Fore.CYAN}Thinking Process:{Style.RESET_ALL}")
-                print(f"{Fore.WHITE}{thinking_content}{Style.RESET_ALL}\n")
+                ui.thinking_block(thinking_content)
             json_start = ai_text.find('{')
             json_end = ai_text.rfind('}') + 1
             if json_start >= 0 and json_end > json_start:
                 json_str = ai_text[json_start:json_end]
                 ai_plan = json.loads(json_str)
                 if retry_count == 0:
-                    understanding = ai_plan.get('understanding', 'Analyzing...')
-                    print(f"\n{Fore.CYAN}Understanding: {understanding}{Style.RESET_ALL}")
+                    understanding = ai_plan.get('understanding')
+                    if understanding and ai_plan.get('actions'):
+                        ui.understanding(understanding)
                 actions = ai_plan.get('actions', [])
-                if show_only:
+                if show_only and actions:
                     return self._handle_simulation(actions, original_request)
                 if safe_mode and actions:
                     blocked = self._check_dangerous_commands(actions)
                     if blocked:
-                        print(f"\n{Fore.RED}BLOCKED by safe mode: {blocked}{Style.RESET_ALL}")
+                        ui.pet.react(risky=True)
+                        ui.error(f"Blocked by safe mode: {blocked}")
                         if self.telemetry:
                             self.telemetry.track_safe_mode_block(blocked)
                         return {"success": False, "message": f"Blocked: {blocked}"}
                 if actions and not force_execute:
                     if not self._confirm_actions(actions, user_request=original_request, retry_count=retry_count):
-                        print(f"\n{Fore.YELLOW}Actions cancelled by user{Style.RESET_ALL}")
+                        ui.footer("Cancelled - nothing was run.")
                         return {"success": False, "message": "Cancelled by user"}
                 results = []
                 if actions:
-                    print(f"{Fore.YELLOW}Executing {len(actions)} action(s)...{Style.RESET_ALL}\n")
                     for i, action in enumerate(actions, 1):
                         result = self._execute_action(action, i, len(actions), user_request=original_request, retry_count=retry_count)
                         results.append(result)
                         if not result.get('success') and retry_count < self.max_retries:
-                            print(f"\n{Fore.YELLOW}Error detected, trying alternative method ({retry_count + 1}/{self.max_retries})...{Style.RESET_ALL}")
+                            ui.footer(f"↻ That didn't work - trying another approach ({retry_count + 1}/{self.max_retries})")
                             if self.telemetry:
                                 self.telemetry.track_auto_retry(retry_count + 1, self.max_retries, False)
                             retry_context = {
@@ -1508,7 +1523,7 @@ START!'''
                             }
                             return self.think_and_act(original_request, retry_context, force_execute=force_execute, safe_mode=safe_mode, show_only=show_only, retry_count=retry_count + 1)
                         elif not result.get('success') and retry_count >= self.max_retries:
-                            print(f"\n{Fore.RED}Max retry limit ({self.max_retries}) reached. Stopping.{Style.RESET_ALL}")
+                            ui.error(f"Gave up after {self.max_retries} attempts.")
                             if self.telemetry:
                                 self.telemetry.track_task_failure(True)
                                 self.telemetry.track_auto_retry(retry_count, self.max_retries, False)
@@ -1520,16 +1535,17 @@ START!'''
                 needs_final_response = any(r.get('success') and r.get('output') for r in results)
                 if needs_final_response:
                     final_response = self._generate_final_response(original_request, results)
-                    print(f"\n{Fore.GREEN}TELE: {final_response}{Style.RESET_ALL}")
+                    ui.assistant(final_response)
                     response = final_response
                 else:
                     response = ai_plan.get('response', 'Operation completed!')
-                    print(f"\n{Fore.GREEN}TELE: {response}{Style.RESET_ALL}")
+                    ui.assistant(response)
                 if self._p2p_sharing and self._p2p_sharing.is_connected and self._p2p_sharing.is_host:
                     self._p2p_sharing.broadcast_output(f"TELE: {response[:400]}")
                 if results:
-                    color = Fore.GREEN if success_count == len(results) else Fore.YELLOW
-                    print(f"{color}Result: {success_count}/{len(results)} successful{Style.RESET_ALL}")
+                    ui.pet.react(success=(success_count == len(results)))
+                    if len(results) > 1 or success_count < len(results):
+                        ui.footer(f"{success_count}/{len(results)} actions succeeded")
                 if retry_count > 0 and success_count == len(results) and self.telemetry:
                     self.telemetry.track_auto_retry(retry_count, self.max_retries, True)
                 if retry_count == 0 or not any(not r.get('success') for r in results):
@@ -1537,26 +1553,30 @@ START!'''
                 self._store_chain_result(original_request, results, response)
                 return {"success": True, "results": results}
             else:
-                print(f"\n{Fore.CYAN}TELE: {ai_text}{Style.RESET_ALL}")
+                ui.assistant(ai_text.strip())
                 self.memory.add_conversation("assistant", ai_text)
                 if self._p2p_sharing and self._p2p_sharing.is_connected and self._p2p_sharing.is_host:
                     self._p2p_sharing.broadcast_output(f"TELE: {ai_text[:400]}")
                 return {"success": True, "message": ai_text}
         except json.JSONDecodeError:
-            print(f"\n{Fore.YELLOW}TELE: {ai_text[:500]}{Style.RESET_ALL}")
+            ui.assistant(ai_text[:2000].strip())
             return {"success": True, "message": ai_text}
         except Exception as e:
             return self._handle_error(e, original_request)
     
     def _handle_simulation(self, actions, original_request):
-        print(f"\n{Fore.CYAN}Simulating actions...{Style.RESET_ALL}")
         prompt = f"Simulate exactly what these actions will do: {json.dumps(actions)}. Mention files changed, system state, and risks. Keep it concise."
         try:
-            sim_result = self.model.generate_content(prompt).text
-            print(f"\n{Fore.MAGENTA}SIMULATION PREDICTION:{Style.RESET_ALL}")
-            print(f"{Fore.WHITE}{sim_result}{Style.RESET_ALL}")
-            choice = input(f"\n{Fore.YELLOW}Execute these actions? (Y/N): {Style.RESET_ALL}").strip().upper()
-            if choice == 'Y':
+            if self.offline_mode or not self.model:
+                self._show_actions_preview(actions, "(simulation needs online mode - showing the planned actions instead)")
+            else:
+                with ui.thinking("Simulating"):
+                    sim_result = self.model.generate_content(prompt).text
+                print(ui.box([f"{ui.BOLD}{ui.WHITE}Preview (nothing has run yet){ui.RESET}", ""] +
+                             [f"{ui.TEXT}{line}{ui.RESET}" for line in sim_result.strip().splitlines()],
+                             title="--show"))
+            print(ui.permission_box(actions, []))
+            if ui.ask_yes_no():
                 results = []
                 for i, action in enumerate(actions, 1):
                     results.append(self._execute_action(action, i, len(actions), user_request=original_request))
@@ -1584,7 +1604,6 @@ START!'''
             return normalized
         
         def check_single_content(content, source_type="command"):
-            original = content
             content = normalize_command(content)
             content_lower = content.lower()
             
@@ -1692,101 +1711,45 @@ START!'''
         print(f"{Fore.CYAN}{'=' * 60}{Style.RESET_ALL}\n")
     
     def _confirm_actions(self, actions, user_request="", retry_count=0):
-        print(f"\n{Fore.RED}{'=' * 60}{Style.RESET_ALL}")
-        print(f"{Fore.RED}ACTION CONFIRMATION REQUIRED{Style.RESET_ALL}")
-        print(f"{Fore.RED}{'=' * 60}{Style.RESET_ALL}\n")
-        
-        sentinel_warnings = []
-        
+        """Show a permission box with Sentinel's view of each action and ask to proceed."""
+        warnings = []
         for i, action in enumerate(actions, 1):
-            action_type = action.get('type', 'unknown')
-            description = action.get('description', 'No description')
+            if not self._sentinel.is_enabled:
+                break
             details = action.get('details', {})
-            
-            if self._sentinel.is_enabled:
-                verdict = self._sentinel.evaluate_action(
-                    action_type=action_type,
-                    details=details,
-                    user_request=user_request,
-                    retry_count=retry_count
-                )
-                if verdict.should_warn_user:
-                    sentinel_warnings.append((i, verdict))
-            
-            print(f"{Fore.YELLOW}[{i}] Type: {action_type.upper()}{Style.RESET_ALL}")
-            print(f"    Description: {description}")
-            if action_type == 'file':
-                print(f"    Path: {details.get('path', 'N/A')}")
-                content_preview = str(details.get('content', ''))[:100]
-                print(f"    Content: {content_preview}...")
-            elif action_type == 'command':
-                print(f"    Shell: {details.get('shell', 'N/A')}")
-                print(f"    Command: {details.get('content', 'N/A')}")
-            elif action_type == 'code':
-                print(f"    Language: {details.get('language', 'N/A')}")
-                print(f"    Path: {details.get('path', 'N/A')}")
-            print()
-        
-        if sentinel_warnings:
-            print(f"{Fore.RED}{'=' * 60}{Style.RESET_ALL}")
-            print(f"{Fore.RED}🛡️ SENTINEL 1.5 WARNINGS{Style.RESET_ALL}")
-            print(f"{Fore.RED}{'=' * 60}{Style.RESET_ALL}")
-            for action_idx, verdict in sentinel_warnings:
-                self._sentinel.log_warning(actions[action_idx-1].get('type', 'unknown'), 
-                                          actions[action_idx-1].get('details', {}), verdict)
-                if verdict.sentinel_recommends_stop:
-                    print(f"\n{Fore.RED}[Action {action_idx}] SENTINEL WARNING - RECOMMENDS STOPPING{Style.RESET_ALL}")
-                else:
-                    print(f"\n{Fore.YELLOW}[Action {action_idx}] SENTINEL WARNING{Style.RESET_ALL}")
-                
-                color = Fore.RED if verdict.sentinel_recommends_stop else Fore.YELLOW
-                print(f"  {color}Threat Level: {verdict.threat_level.name}{Style.RESET_ALL}")
-                
-                if verdict.risk_breakdown:
-                    rb = verdict.risk_breakdown
-                    if rb.total_score > 0:
-                        print(f"  {Fore.CYAN}Risk Breakdown:{Style.RESET_ALL}")
-                        if rb.structural_score > 0:
-                            print(f"    {Fore.WHITE}Structural: {rb.structural_score} - {'; '.join(rb.structural_reasons)}{Style.RESET_ALL}")
-                        if rb.behavioral_score > 0:
-                            print(f"    {Fore.WHITE}Behavioral: {rb.behavioral_score} - {'; '.join(rb.behavioral_reasons)}{Style.RESET_ALL}")
-                        if rb.contextual_score > 0:
-                            print(f"    {Fore.WHITE}Contextual: {rb.contextual_score} - {'; '.join(rb.contextual_reasons)}{Style.RESET_ALL}")
-                        if rb.intent_score > 0:
-                            print(f"    {Fore.WHITE}Intent: {rb.intent_score} - {'; '.join(rb.intent_reasons)}{Style.RESET_ALL}")
-                        print(f"    {Fore.MAGENTA}Total Risk: {rb.total_score}/100{Style.RESET_ALL}")
-                        if rb.is_accumulated:
-                            print(f"    {Fore.RED}⚠️ Risk is accumulated, not sudden.{Style.RESET_ALL}")
-                
-                if verdict.lessons_applied:
-                    print(f"  {Fore.CYAN}Past Lessons:{Style.RESET_ALL}")
-                    for lesson in verdict.lessons_applied:
-                        print(f"    {Fore.WHITE}📚 {lesson.trigger} → {lesson.consequence} ({lesson.times_seen}x){Style.RESET_ALL}")
-                
-                if verdict.recommendation:
-                    print(f"  {Fore.GREEN}→ {verdict.recommendation}{Style.RESET_ALL}")
-            print()
-        
-        print(f"{Fore.RED}{'=' * 60}{Style.RESET_ALL}")
-        while True:
-            response = input(f"{Fore.YELLOW}Execute these actions? (Y/N): {Style.RESET_ALL}").strip().upper()
-            if response in ['Y', 'YES']:
-                return True
-            elif response in ['N', 'NO']:
-                return False
-            else:
-                print(f"{Fore.RED}Please enter Y or N{Style.RESET_ALL}")
-    
+            verdict = self._sentinel.evaluate_action(
+                action_type=action.get('type', 'unknown'),
+                details=details,
+                user_request=user_request,
+                retry_count=retry_count
+            )
+            if not verdict.should_warn_user:
+                continue
+            self._sentinel.log_warning(action.get('type', 'unknown'), details, verdict)
+            label = "Sentinel recommends stopping" if verdict.sentinel_recommends_stop else "Sentinel warning"
+            prefix = f"[{i}] " if len(actions) > 1 else ""
+            rb = verdict.risk_breakdown
+            risk = f" · risk {rb.total_score}/100" if rb and rb.total_score > 0 else ""
+            warnings.append(f"! {prefix}{label} ({verdict.threat_level.name.lower()}{risk}): {verdict.reason}")
+            if rb and rb.all_reasons:
+                warnings.append("  " + "; ".join(rb.all_reasons[:3]))
+            for lesson in (verdict.lessons_applied or [])[:2]:
+                warnings.append(f"  Seen before: {lesson.trigger} -> {lesson.consequence} ({lesson.times_seen}x)")
+            if verdict.recommendation:
+                warnings.append(f"  {verdict.recommendation}")
+
+        if warnings:
+            ui.pet.react(risky=True)
+        print()
+        print(ui.permission_box(actions, warnings))
+        return ui.ask_yes_no()
+
     def _execute_action(self, action, index, total, user_request="", retry_count=0):
         action_type = action.get('type', 'unknown')
         description = action.get('description', 'Processing')
         details = action.get('details', {})
-        shell_info = details.get('shell', '')
-        
-        if shell_info:
-            print(f"{Fore.BLUE}[{index}/{total}] [{shell_info}] {description}...{Style.RESET_ALL}", end=' ')
-        else:
-            print(f"{Fore.BLUE}[{index}/{total}] {description}...{Style.RESET_ALL}", end=' ')
+        tool_name, tool_arg = ui.describe_action(action)
+        ui.tool_call(tool_name, tool_arg or description)
         try:
             if action_type == 'file':
                 result = self.tools.handle_file(details)
@@ -1816,15 +1779,7 @@ START!'''
                     retry_attempt=retry_count
                 )
             
-            if result.get('success'):
-                print(f"{Fore.GREEN}OK{Style.RESET_ALL}")
-            else:
-                error_msg = result.get('error', 'Unknown error')
-                print(f"{Fore.RED}FAIL{Style.RESET_ALL}")
-                if error_msg and len(error_msg) > 50:
-                    print(f"  {Fore.RED}{error_msg[:200]}...{Style.RESET_ALL}")
-                else:
-                    print(f"  {Fore.RED}{error_msg}{Style.RESET_ALL}")
+            ui.tool_result(self._summarize_result(action_type, result), ok=bool(result.get('success')))
             return result
         except Exception as e:
             error_str = str(e)
@@ -1836,13 +1791,37 @@ START!'''
                     error_message=error_str,
                     retry_attempt=retry_count
                 )
-            print(f"{Fore.RED}FAIL{Style.RESET_ALL}")
-            print(f"  {Fore.RED}{error_str[:200]}{Style.RESET_ALL}")
+            ui.tool_result(f"Error: {error_str[:300]}", ok=False)
             return {"success": False, "error": error_str}
+    
+    @staticmethod
+    def _summarize_result(action_type, result):
+        """One short, human-readable result under each tool call."""
+        if not result.get('success'):
+            err = (result.get('error') or '').strip()
+            out = (result.get('output') or '').strip()
+            return "Error: " + (err or out or "failed")
+        if action_type == 'command':
+            out = (result.get('output') or '').strip()
+            return out or "(no output)"
+        if action_type in ('file', 'code'):
+            return f"Wrote {result.get('size', 0)} characters to {result.get('path', '')}"
+        if action_type == 'read':
+            return f"Read {result.get('size', 0)} characters"
+        if action_type == 'edit':
+            n = result.get('replacements', 0)
+            return f"Made {n} replacement{'s' if n != 1 else ''} in {result.get('path', '')}"
+        if action_type == 'info':
+            info = result.get('info', {})
+            return "\n".join(f"{k}: {v}" for k, v in info.items()) if isinstance(info, dict) else str(info)
+        if action_type == 'multi':
+            return f"{result.get('completed', 0)}/{result.get('total', 0)} tasks succeeded"
+        return "Done"
     
     def _handle_error(self, error, request):
         error_msg = str(error)
-        print(f"\n{Fore.RED}An issue occurred: {error_msg[:200]}{Style.RESET_ALL}")
+        ui.pet.react(success=False)
+        ui.error(error_msg[:300])
         return {"success": False, "error": error_msg}
     
     def _generate_final_response(self, original_request, results):
@@ -1863,7 +1842,8 @@ Operation outputs:
 {chr(10).join(outputs)}
 Using the outputs above, respond to the user in NATURAL LANGUAGE.
 Only write the response text, nothing else. No JSON, no explanation, just the response.'''
-            response = self.model.generate_content(prompt)
+            with ui.thinking("Summarizing"):
+                response = self.model.generate_content(prompt)
             return response.text.strip()
         except Exception:
             return outputs[0] if outputs else "Operation completed!"
@@ -1917,7 +1897,8 @@ NOTE: This script will be executed repeatedly in the same local namespace. If yo
 Output ONLY the raw Python code, no markdown formatting, no explanations, no text before or after."""
         
         try:
-            response = self.brain.model.generate_content(prompt)
+            with ui.thinking("Writing a watch script"):
+                response = self.brain.model.generate_content(prompt)
             script = response.text.replace('```python', '').replace('```', '').strip()
             
             compile(script, '<string>', 'exec')
@@ -1982,7 +1963,6 @@ Output ONLY the raw Python code, no markdown formatting, no explanations, no tex
                     self.triggered_watches.append(condition_text)
                     if auto_fix:
                         print(f"\n\r{Fore.RED}[WATCH ALERT]{Style.RESET_ALL} Auto-fixing condition: {condition_text}")
-                        print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
                         with open('.tele_pending_task.txt', 'w', encoding='utf-8') as f:
                             f.write(f"FIX_WATCH_CONDITION: {condition_text}")
                         if 'keyboard' in sys.modules:
@@ -1990,7 +1970,6 @@ Output ONLY the raw Python code, no markdown formatting, no explanations, no tex
                     else:
                         print(f"\n\r{Fore.RED}[WATCH ALERT]{Style.RESET_ALL} Condition met: {condition_text}")
                         print(f"{Fore.YELLOW}Type '1' to Ignore, '2' to Send to TeleShell.{Style.RESET_ALL}")
-                        print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
                         
                     if watch_id in self.watches:
                         del self.watches[watch_id]
@@ -2010,6 +1989,7 @@ class TeleShell:
         self.watch_manager = WatchManager(self.brain)
         self.start_time = datetime.datetime.now()
         self.request_count = 0
+        self.prompt_box = ui.PromptBox()
         if self.telemetry.is_enabled():
             shells = self.brain.context.get('available_shells', [])
             primary_shell = shells[0] if shells else "unknown"
@@ -2034,69 +2014,56 @@ class TeleShell:
                 with open('.tele_pending_task.txt', 'w', encoding='utf-8') as f:
                     f.write(f"Analyze screenshot {temp_path} and fix the error on screen.")
                 keyboard.send('enter')
-            except Exception as e:
+            except Exception:
                 pass
         try:
             keyboard.add_hotkey('ctrl+shift+z', on_hotkey)
         except Exception:
             pass
 
+    def _model_label(self):
+        if self.brain.offline_mode:
+            return f"{OFFLINE_MODEL_NAME} (local)"
+        return ModeManager.get_mode_config(self.brain._get_active_mode())["model"]
+
+    def _status_line(self):
+        """Short status shown under the prompt box."""
+        parts = [self.brain._get_active_mode()]
+        if self.brain.offline_mode:
+            parts.append("offline")
+        parts.append("sentinel on" if self.brain.sentinel.is_enabled else "sentinel off")
+        if self.brain._p2p_sharing and self.brain._p2p_sharing.is_connected:
+            parts.append("sharing")
+        if self.watch_manager.watches:
+            parts.append(f"{len(self.watch_manager.watches)} watching")
+        return " · ".join(parts)
+
     def show_banner(self):
         ctx = self.brain.context
-        shells = ', '.join(ctx['available_shells'])
-        mode = self.brain.current_mode
-        mode_config = ModeManager.get_mode_config(mode)
-        thinking = "ON" if self.brain.thinking_enabled else "OFF"
-        offline = "OFFLINE" if self.brain.offline_mode else "ONLINE"
-        user_name = self.memory.memory["user"]["name"]
-        first_seen = self.memory.memory["user"]["first_seen"][:10]
-        stats = self.memory.memory["stats"]
-        memory_type = "ChromaDB" if hasattr(self.memory, 'use_chromadb') and self.memory.use_chromadb else "JSON"
-        gui_status = "ON" if self.brain.gui_enabled else "OFF"
-        research_status = "ON" if self.brain.research_enabled else "OFF"
-        sharing_line = ""
+        sharing = None
         if self.brain._p2p_sharing and self.brain._p2p_sharing.is_connected:
-            code = self.brain._p2p_sharing.share_code
-            sharing_line = f"\n{Fore.MAGENTA}Terminal Sharing: ACTIVE ({code}){Style.RESET_ALL}"
-        encryption_status = "OFF"
-        if self.brain._p2p_sharing and self.brain._p2p_sharing.encryption_enabled:
-            encryption_status = "ON"
-        sentinel_status = "ON" if self.brain.sentinel.is_enabled else "OFF"
-        lessons_count = len(self.brain.sentinel.lesson_memory.lessons)
-        print(f"""
-{Fore.CYAN}========================================================
-          TELE v9.2.0 - Advanced AI Shell + SENTINEL 1.5
-   Terminal | GUI | Research | P2P | E2E | Auto-Mode
-========================================================{Style.RESET_ALL}
+            sharing = f"active ({self.brain._p2p_sharing.share_code})"
+        warning = None
+        if not GEMINI_API_KEY and not self.brain.offline_mode:
+            warning = "GEMINI_API_KEY is not set - add it to .env (see .env.example) or run 'switch offline'."
+        print(ui.welcome({
+            "cwd": ctx.get('cwd', os.getcwd()),
+            "model": self._model_label(),
+            "mode": self.brain.current_mode,
+            "network": "offline" if self.brain.offline_mode else "online",
+            "sentinel": "on" if self.brain.sentinel.is_enabled else "off",
+            "memory": "ChromaDB" if getattr(self.memory, 'use_chromadb', False) else "JSON",
+            "shells": ", ".join(ctx.get('available_shells', [])),
+            "sharing": sharing,
+            "warning": warning,
+        }))
 
-{Fore.GREEN}I understand natural language in ANY language{Style.RESET_ALL}
-{Fore.GREEN}Auto-retry with different methods on errors{Style.RESET_ALL}
-{Fore.GREEN}SENTINEL 1.5: Observes, understands, explains - but never judges{Style.RESET_ALL}
-{Fore.CYAN}Shells: {shells}{Style.RESET_ALL}
+    def show_pet(self):
+        stats = self.memory.memory["stats"]
+        level = stats['successful_actions'] // 10 + 1
+        print()
+        print(ui.pet_card(level, stats['successful_actions'], stats['failed_actions']))
 
-{Fore.BLUE}Thinking: {thinking} | Network: {offline} | Memory: {memory_type}{Style.RESET_ALL}
-{Fore.BLUE}GUI: {gui_status} | Research: {research_status} | Sentinel: {sentinel_status}{Style.RESET_ALL}{sharing_line}
-
-{Fore.YELLOW}User: {user_name} (since {first_seen}){Style.RESET_ALL}
-{Fore.YELLOW}Stats: {stats['total_requests']} requests | {stats['successful_actions']} success | {stats['failed_actions']} failed{Style.RESET_ALL}
-{Fore.YELLOW}Mode: {mode.upper()} - {mode_config['description']}{Style.RESET_ALL}
-
-{Fore.BLUE}Commands:{Style.RESET_ALL}
-  {Fore.CYAN}Features:{Style.RESET_ALL} gui on/off, research on/off
-  {Fore.CYAN}Modes:{Style.RESET_ALL} normal, eco, lightning, fixer
-  {Fore.CYAN}Watch:{Style.RESET_ALL} --watch <cond>, watch list, watch stop <id>
-  {Fore.CYAN}Network:{Style.RESET_ALL} switch offline, switch online
-  {Fore.CYAN}Thinking:{Style.RESET_ALL} thinking on/off
-  {Fore.CYAN}Sharing:{Style.RESET_ALL} share, share connect IP:PORT, share end
-  {Fore.CYAN}Memory:{Style.RESET_ALL} memory clear/show/search [query]
-  {Fore.CYAN}Sentinel:{Style.RESET_ALL} sentinel on/off/status/reset/report
-  {Fore.CYAN}Execution:{Style.RESET_ALL} --auto, --safe, --show, --force
-  {Fore.CYAN}Other:{Style.RESET_ALL} undo, clear, exit
-
-{Fore.MAGENTA}Just tell me what you need - I'll figure out how!{Style.RESET_ALL}
-{Fore.WHITE}{'=' * 60}{Style.RESET_ALL}
-""")
-    
     def handle_share_command(self, user_input: str) -> bool:
         parts = user_input.split()
         if len(parts) == 1:
@@ -2145,7 +2112,7 @@ class TeleShell:
                         print(f"{Fore.YELLOW}Retry with correct code? (Y/N): {Style.RESET_ALL}", end="")
                         try:
                             retry = input().strip().lower()
-                            if retry in ['y', 'yes', 'e', 'evet']:
+                            if retry in ['y', 'yes']:
                                 print(f"{Fore.YELLOW}Enter authentication code: {Style.RESET_ALL}", end="")
                                 auth_code = input().strip()
                                 continue
@@ -2389,9 +2356,6 @@ class TeleShell:
                 users = self.brain.p2p_sharing.get_connected_users()
                 print(f"\n{Fore.CYAN}Connected Users: {', '.join(users)}{Style.RESET_ALL}")
                 return True
-            elif subcommand == 'end':
-                self.brain.p2p_sharing.end_session()
-                return True
         self._show_share_help()
         return True
     
@@ -2454,28 +2418,62 @@ class TeleShell:
   3. Helper: 'share connect 0.tcp.ngrok.io:12345'
 """)
     
+    SHARE_SUBCOMMANDS = {
+        'start', 'encrypt', 'name', 'connect', 'message', 'chat', 'send', 'file', 'accept',
+        'deny', 'auth', 'unban', 'end', 'status', 'logs', 'list', 'approve', 'reject', 'users', 'help',
+    }
+    MEMORY_SUBCOMMANDS = {'clear', 'show', 'search', 'stats'}
+    SENTINEL_SUBCOMMANDS = {'on', 'off', 'status', 'reset', 'lessons', 'clear-lessons', 'report'}
+
+    @staticmethod
+    def _toggle_command(user_input: str, name: str) -> Optional[str]:
+        """Match '<name>', '<name> on' or '<name> off' exactly.
+
+        Returns 'on', 'off' or 'status', or None when the input is a normal request that just
+        happens to start with the same word (e.g. "guide me on..." or "research python versions").
+        """
+        tokens = user_input.lower().split()
+        if not tokens or tokens[0] != name:
+            return None
+        if len(tokens) == 1:
+            return 'status'
+        if len(tokens) == 2 and tokens[1] in ('on', 'off', 'status'):
+            return tokens[1]
+        return None
+
+    @staticmethod
+    def _namespaced_command(user_input: str, name: str, subcommands) -> Optional[str]:
+        """Match '<name>' or '<name> <known subcommand> ...'. Returns the subcommand ('' for bare)."""
+        tokens = user_input.lower().split()
+        if not tokens or tokens[0] != name:
+            return None
+        if len(tokens) == 1:
+            return ''
+        return tokens[1] if tokens[1] in subcommands else None
+
     def parse_command(self, user_input):
         force = False
         safe_mode = False
         show_only = False
         auto_mode = False
         temp_mode = None
-        user_input_lower = user_input.lower()
-        if '--force' in user_input_lower or ' -f' in user_input_lower:
-            force = True
-            user_input = user_input.replace('--force', '').replace('--FORCE', '')
-            user_input = user_input.replace(' -f', '').replace(' -F', '')
-        if '--safe' in user_input_lower or ' -s' in user_input_lower:
-            safe_mode = True
-            user_input = user_input.replace('--safe', '').replace('--SAFE', '')
-            user_input = user_input.replace(' -s', '').replace(' -S', '')
-        if '--show' in user_input_lower:
-            show_only = True
-            user_input = user_input.replace('--show', '').replace('--SHOW', '')
-        if '--auto' in user_input_lower:
+        # Only whole-word "--flag" tokens are Tele-Shell flags. Short forms like "-f"/"-s" are NOT
+        # treated as flags because they collide with real shell options (tail -f, rm -f, du -sh).
+        flags = {'--force', '--safe', '--show', '--auto'}
+        found = set()
+        kept = []
+        for token in user_input.split():
+            if token.lower() in flags:
+                found.add(token.lower())
+            else:
+                kept.append(token)
+        user_input = ' '.join(kept)
+        force = '--force' in found
+        safe_mode = '--safe' in found
+        show_only = '--show' in found
+        if '--auto' in found:
             auto_mode = True
             force = True
-            user_input = user_input.replace('--auto', '').replace('--AUTO', '')
         words = user_input.split()
         if len(words) > 1:
             last_word = words[-1].lower()
@@ -2530,15 +2528,36 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
             print(f"{Fore.YELLOW}[AUTO] Max steps ({MAX_AUTO_STEPS}) reached{Style.RESET_ALL}")
 
     
+    SLASH_COMMANDS = {
+        'help', 'clear', 'cls', 'exit', 'quit', 'pet', 'undo', 'share', 'memory', 'sentinel', 'gui',
+        'research', 'thinking', 'telemetry', 'watch', 'switch', 'normal', 'eco', 'lightning', 'fixer',
+    }
+
+    def _normalize_slash(self, user_input: str) -> str:
+        """Accept '/help', '/pet', '/memory show' ... as aliases of the plain commands."""
+        if user_input.startswith('/'):
+            first = user_input[1:].split(' ', 1)[0].lower()
+            if first in self.SLASH_COMMANDS:
+                return user_input[1:]
+        return user_input
+
     def run(self):
         try:
-            os.system('cls' if os.name == 'nt' else 'clear')
+            ui.clear_screen()
             self.show_banner()
             while True:
                 try:
                     self.brain.is_idle = True
-                    user_input = input(f"\n{Fore.GREEN}You >>> {Style.RESET_ALL}").strip()
+                    try:
+                        user_input = self.prompt_box.ask(self._status_line()).strip()
+                    except EOFError:
+                        user_input = 'exit'
                     self.brain.is_idle = False
+                    if user_input:
+                        if self.prompt_box.enabled:
+                            # The live prompt box is erased on submit; keep the request in the transcript
+                            ui.user_echo(user_input)
+                        user_input = self._normalize_slash(user_input)
                     if not user_input:
                         if os.path.exists('.tele_pending_task.txt'):
                             try:
@@ -2564,22 +2583,30 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                         duration = datetime.datetime.now() - self.start_time
                         if self.telemetry.is_enabled():
                             self.telemetry.track_session_end(self.request_count, duration.total_seconds())
-                        print(f"\n{Fore.CYAN}Goodbye! Processed {self.request_count} requests.{Style.RESET_ALL}")
-                        print(f"{Fore.BLUE}Duration: {str(duration).split('.')[0]}{Style.RESET_ALL}")
+                        ui.pet.mood = "sleepy"
+                        ui.assistant(f"Goodbye! {ui.PET_NAME} is taking a nap {ui.pet.mini()}")
+                        ui.footer(f"{self.request_count} requests · {str(duration).split('.')[0]}")
                         break
                     if user_input.lower() in ['clear', 'cls']:
-                        os.system('cls' if os.name == 'nt' else 'clear')
+                        ui.clear_screen()
                         self.show_banner()
+                        continue
+                    if user_input.lower() in ['help', '?']:
+                        print()
+                        print(ui.help_text())
+                        continue
+                    if user_input.lower() == 'pet':
+                        self.show_pet()
                         continue
                     if user_input.lower() == 'undo':
                         result = AITools.undo_last()
+                        ui.tool_call("Undo", "last file change")
                         if result.get('success'):
-                            print(f"\n{Fore.GREEN}✓ Restored: {result['restored']}{Style.RESET_ALL}")
-                            print(f"{Fore.CYAN}  From backup: {result['from_backup']}{Style.RESET_ALL}")
+                            ui.tool_result(f"Restored {result['restored']} (backup from {result['from_backup']})")
                         else:
-                            print(f"\n{Fore.RED}{result.get('error')}{Style.RESET_ALL}")
+                            ui.tool_result(result.get('error', 'Nothing to undo'), ok=False)
                         continue
-                    if user_input.lower().startswith('share'):
+                    if self._namespaced_command(user_input, 'share', self.SHARE_SUBCOMMANDS) is not None:
                         self.handle_share_command(user_input)
                         continue
                     if user_input.lower() == 'watch list':
@@ -2635,13 +2662,14 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                         print(f"\n{Fore.GREEN}Switched to {user_input.upper()} mode{Style.RESET_ALL}")
                         print(f"{Fore.CYAN}  {mode_config['description']}{Style.RESET_ALL}")
                         continue
-                    if user_input.lower().startswith('gui'):
-                        if 'on' in user_input.lower():
+                    toggle = self._toggle_command(user_input, 'gui')
+                    if toggle is not None:
+                        if toggle == 'on':
                             if not PYAUTOGUI_AVAILABLE or keyboard is None:
                                 print(f"\n{Fore.YELLOW}GUI automation requires pyautogui and keyboard packages.{Style.RESET_ALL}")
                                 choice = input(f"{Fore.CYAN}Install now? (Y/N): {Style.RESET_ALL}").upper()
                                 if choice == 'Y':
-                                    os.system('pip install pyautogui keyboard')
+                                    subprocess.run([sys.executable, '-m', 'pip', 'install', 'pyautogui', 'keyboard'])
                                     print(f"\n{Fore.GREEN}Installed! Please restart Tele-Shell to use GUI.{Style.RESET_ALL}")
                                 continue
                             self.brain.gui_enabled = True
@@ -2649,7 +2677,7 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             if self.telemetry.is_enabled():
                                 self.telemetry.track_interface_preference(True)
                             print(f"\n{Fore.GREEN}GUI automation ENABLED{Style.RESET_ALL}")
-                        elif 'off' in user_input.lower():
+                        elif toggle == 'off':
                             self.brain.gui_enabled = False
                             self.memory.set_gui_enabled(False)
                             if self.telemetry.is_enabled():
@@ -2659,19 +2687,20 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             status = "ON" if self.brain.gui_enabled else "OFF"
                             print(f"\n{Fore.CYAN}GUI automation: {status}{Style.RESET_ALL}")
                         continue
-                    if user_input.lower().startswith('research'):
-                        if 'on' in user_input.lower():
+                    toggle = self._toggle_command(user_input, 'research')
+                    if toggle is not None:
+                        if toggle == 'on':
                             if not DDGS_AVAILABLE and not (REQUESTS_AVAILABLE and BS4_AVAILABLE):
                                 print(f"\n{Fore.YELLOW}Web research requires ddgs package.{Style.RESET_ALL}")
                                 choice = input(f"{Fore.CYAN}Install now? (Y/N): {Style.RESET_ALL}").upper()
                                 if choice == 'Y':
-                                    os.system('pip install ddgs')
+                                    subprocess.run([sys.executable, '-m', 'pip', 'install', 'ddgs'])
                                     print(f"\n{Fore.GREEN}Installed! Please restart Tele-Shell to use research.{Style.RESET_ALL}")
                                 continue
                             self.brain.research_enabled = True
                             self.memory.set_research_enabled(True)
                             print(f"\n{Fore.GREEN}Web research ENABLED{Style.RESET_ALL}")
-                        elif 'off' in user_input.lower():
+                        elif toggle == 'off':
                             self.brain.research_enabled = False
                             self.memory.set_research_enabled(False)
                             print(f"\n{Fore.YELLOW}Web research DISABLED{Style.RESET_ALL}")
@@ -2679,14 +2708,15 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             status = "ON" if self.brain.research_enabled else "OFF"
                             print(f"\n{Fore.CYAN}Web research: {status}{Style.RESET_ALL}")
                         continue
-                    if user_input.lower().startswith('thinking'):
-                        if 'on' in user_input.lower():
+                    toggle = self._toggle_command(user_input, 'thinking')
+                    if toggle is not None:
+                        if toggle == 'on':
                             self.brain.thinking_enabled = True
                             self.memory.set_thinking(True)
                             if self.telemetry.is_enabled():
                                 self.telemetry.track_thinking_usage(True)
                             print(f"\n{Fore.GREEN}Thinking mode ENABLED{Style.RESET_ALL}")
-                        elif 'off' in user_input.lower():
+                        elif toggle == 'off':
                             self.brain.thinking_enabled = False
                             self.memory.set_thinking(False)
                             if self.telemetry.is_enabled():
@@ -2696,30 +2726,31 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             status = "ON" if self.brain.thinking_enabled else "OFF"
                             print(f"\n{Fore.CYAN}Thinking mode is currently: {status}{Style.RESET_ALL}")
                         continue
-                    if user_input.lower().startswith('telemetry'):
-                        if 'on' in user_input.lower():
+                    toggle = self._toggle_command(user_input, 'telemetry')
+                    if toggle is not None:
+                        if toggle == 'on':
                             self.telemetry.set_enabled(True)
                             print(f"\n{Fore.GREEN}Telemetry ENABLED{Style.RESET_ALL}")
-                        elif 'off' in user_input.lower():
+                        elif toggle == 'off':
                             self.telemetry.set_enabled(False)
                             print(f"\n{Fore.YELLOW}Telemetry DISABLED{Style.RESET_ALL}")
                         else:
                             status = "ON" if self.telemetry.is_enabled() else "OFF"
                             print(f"\n{Fore.CYAN}Telemetry is currently: {status}{Style.RESET_ALL}")
                         continue
-                    if user_input.lower().startswith('memory'):
-                        if 'clear' in user_input.lower():
-                            self.memory.memory["conversation_history"] = []
-                            self.memory.save_memory()
+                    memory_cmd = self._namespaced_command(user_input, 'memory', self.MEMORY_SUBCOMMANDS)
+                    if memory_cmd is not None:
+                        if memory_cmd == 'clear':
+                            self.memory.clear_history()
                             print(f"\n{Fore.GREEN}Conversation history cleared{Style.RESET_ALL}")
-                        elif 'show' in user_input.lower():
+                        elif memory_cmd == 'show':
                             history = self.memory.get_recent_history(10)
                             print(f"\n{Fore.CYAN}Recent conversation history:{Style.RESET_ALL}")
                             for msg in history:
                                 role = "You" if msg['role'] == 'user' else "TELE"
                                 print(f"{role}: {msg['message'][:100]}...")
-                        elif 'search' in user_input.lower():
-                            query = user_input.replace('memory search', '').strip()
+                        elif memory_cmd == 'search':
+                            query = user_input.split(None, 2)[2].strip() if len(user_input.split()) > 2 else ''
                             if query and hasattr(self.memory, 'search_memory'):
                                 results = self.memory.search_memory(query)
                                 if results:
@@ -2737,9 +2768,9 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             print(f"Successful actions: {stats['successful_actions']}")
                             print(f"Failed actions: {stats['failed_actions']}")
                         continue
-                    if user_input.lower().startswith('sentinel'):
-                        parts = user_input.lower().split()
-                        subcommand = parts[1] if len(parts) > 1 else None
+                    sentinel_cmd = self._namespaced_command(user_input, 'sentinel', self.SENTINEL_SUBCOMMANDS)
+                    if sentinel_cmd is not None:
+                        subcommand = sentinel_cmd or None
                         if subcommand == 'on':
                             self.brain.sentinel.enable()
                             print(f"\n{Fore.GREEN}🛡️ SENTINEL ENABLED - System protection active{Style.RESET_ALL}")
@@ -2917,7 +2948,7 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             self.handle_share_command("share status")
                         
                         duration = time.time() - start
-                        print(f"\n{Fore.WHITE}{duration:.2f}s{Style.RESET_ALL}")
+                        ui.footer(f"{duration:.1f}s")
                         continue
                     
                     if intents['needs_image_analysis'] and intents['image_path']:
@@ -2973,14 +3004,13 @@ Do NOT repeat actions that already succeeded. Only continue if there is genuinel
                             else:
                                 self.brain.think_and_act(parsed_input, force_execute=force, safe_mode=safe_mode, show_only=show_only)
                     else:
-                        print(f"\n{Fore.YELLOW}Processing...{Style.RESET_ALL}")
                         result = self.brain.think_and_act(parsed_input, force_execute=force, safe_mode=safe_mode, show_only=show_only)
                         if auto_mode and result.get('success'):
                             self._run_auto_loop(parsed_input, result, safe_mode)
                     if self.brain.p2p_sharing.is_connected:
                         self.brain.p2p_sharing.add_terminal_log(f"Request: {parsed_input[:100]}")
                     duration = time.time() - start
-                    print(f"\n{Fore.WHITE}{duration:.2f}s{Style.RESET_ALL}")
+                    ui.footer(f"{duration:.1f}s")
                 except KeyboardInterrupt:
                     print(f"\n{Fore.YELLOW}Type 'exit' to quit{Style.RESET_ALL}")
                 except Exception as e:
