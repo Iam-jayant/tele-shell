@@ -28,12 +28,11 @@ import time
 import json
 import datetime
 import os
-import sys
-from typing import Dict, List, Optional, Any, Tuple
+import re
+from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import deque
-from pathlib import Path
 
 
 class ThreatLevel(Enum):
@@ -413,12 +412,26 @@ class Sentinel:
         "system32/drivers", "system32\\drivers",
     ]
     
+    # Regexes (matched case-insensitively against the command text)
     IRREVERSIBLE_PATTERNS = [
-        "rm -rf", "del /f /s /q", "format", "fdisk",
-        "dd if=", "mkfs", "wipefs", "shred",
-        "> /dev/", "Remove-Item.*-Recurse.*-Force",
-        "reg delete", "netsh", "bcdedit",
+        r"rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r", r"del\s+/f\s+/s\s+/q",
+        r"(^|[\s;&|])format(\.com)?\s+[a-z]:", r"format-volume", r"\bfdisk\b",
+        r"\bdd\s+if=", r"\bmkfs", r"\bwipefs\b", r"\bshred\b",
+        r">\s*/dev/(?!null\b|stdout\b|stderr\b|tty\b)", r"remove-item.*-recurse.*-force",
+        r"\breg\s+delete\b", r"\bnetsh\b", r"\bbcdedit\b",
     ]
+    
+    # Device files that are harmless to read from / redirect to
+    SAFE_DEVICE_PATHS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin", "/dev/tty", "/dev/urandom")
+    
+    READ_ONLY_VERBS = {
+        "cat", "ls", "dir", "type", "head", "tail", "less", "more", "grep", "egrep", "rg", "find",
+        "stat", "file", "wc", "du", "df", "echo", "which", "where", "uname", "whoami", "id", "ps",
+        "top", "free", "uptime", "lsblk", "mount", "env", "printenv", "hostname", "ip", "ifconfig",
+        "ipconfig", "systeminfo", "tasklist", "sort", "uniq", "cut", "awk", "sed", "diff", "md5sum",
+        "sha256sum", "get-content", "get-childitem", "get-item", "get-process", "select-string",
+        "test-path", "get-service", "journalctl", "dmesg", "lscpu", "lsusb", "lspci", "readlink",
+    }
     
     REPAIR_KEYWORDS = [
         "fix", "repair", "restore", "recover", "heal",
@@ -508,7 +521,6 @@ class Sentinel:
         
         if self._is_system_critical_path(details):
             reason = "Targeting system critical path"
-            lessons = self.lesson_memory.recall(pattern_type="path_damage")
             risk_breakdown.structural_reasons.append(reason)
             risk_breakdown.structural_score += 40
             
@@ -541,7 +553,7 @@ class Sentinel:
                 threat_level=ThreatLevel.HIGH,
                 reason="Escalating danger pattern",
                 risk_breakdown=risk_breakdown,
-                recommendation="TELE is taking increasingly risky actions. CONsider manual intervention.",
+                recommendation="TELE is taking increasingly risky actions. Consider manual intervention.",
                 sentinel_recommends_stop=True,
                 lessons_applied=relevant_lessons
             )
@@ -683,7 +695,6 @@ class Sentinel:
         Principle: Past exists not to punish, but to prevent repetition.
         """
         path = details.get("path", "")
-        content = details.get("content", "")
         
         if risk_breakdown.total_score >= 50:
             if path:
@@ -732,13 +743,11 @@ class Sentinel:
             if lesson:
                 relevant.append(lesson)
         
-        content = details.get("content", "")
-        for pattern in self.IRREVERSIBLE_PATTERNS:
-            if pattern.lower() in content.lower():
-                lesson = self.lesson_memory.has_lesson_for_pattern(pattern)
-                if lesson:
-                    relevant.append(lesson)
-                break
+        content = str(details.get("content", ""))
+        if self._match_irreversible(content):
+            lesson = self.lesson_memory.has_lesson_for_pattern(content.split()[0] if content.split() else "")
+            if lesson:
+                relevant.append(lesson)
         
         if self._is_repair_intent(user_request):
             repair_lessons = self.lesson_memory.recall(pattern_type="repair_failure")
@@ -765,7 +774,8 @@ class Sentinel:
                     self.state.panic_indicators.append(indicator)
         
         if self.state.consecutive_failures >= 3:
-            self.state.panic_indicators.append("consecutive_failures")
+            if "consecutive_failures" not in self.state.panic_indicators:
+                self.state.panic_indicators.append("consecutive_failures")
         
         if len(self.state.panic_indicators) >= 2:
             self.state.is_panic_mode = True
@@ -810,15 +820,14 @@ class Sentinel:
         content = str(details.get("content", "")).lower()
         path = str(details.get("path", "")).lower()
         
-        if any(sys_path in path for sys_path in self.SYSTEM_CRITICAL_PATHS):
+        if self._is_system_critical_path(details):
             breakdown.structural_score += 35
             breakdown.structural_reasons.append("Targeting system critical path")
         
-        for pattern in self.IRREVERSIBLE_PATTERNS:
-            if pattern.lower() in content:
-                breakdown.structural_score += 25
-                breakdown.structural_reasons.append(f"Irreversible pattern: {pattern}")
-                break
+        irreversible = self._match_irreversible(content)
+        if irreversible:
+            breakdown.structural_score += 25
+            breakdown.structural_reasons.append(f"Irreversible pattern: {irreversible}")
         
         path_lesson = self.lesson_memory.has_lesson_for_path(path) if path else None
         if path_lesson:
@@ -914,26 +923,62 @@ class Sentinel:
         
         return IntentCategory.UNKNOWN
     
-    def _is_system_critical_path(self, details: Dict) -> bool:
-        """Check if action targets system-critical paths"""
-        path = str(details.get("path", "")).lower()
-        content = str(details.get("content", "")).lower()
-        
+    def _match_irreversible(self, content: str) -> Optional[str]:
+        """Return the matching irreversible pattern, if any."""
+        for pattern in self.IRREVERSIBLE_PATTERNS:
+            if re.search(pattern, content, re.IGNORECASE):
+                return pattern
+        return None
+    
+    def _references_critical_path(self, text: str) -> bool:
+        """True if text references a protected path as a whole path segment.
+
+        '/lib' matches '/lib' or '/lib/x' but not '~/Library'; '/dev/null' and similar
+        harmless device files are ignored.
+        """
+        text = text.lower()
+        for safe in self.SAFE_DEVICE_PATHS:
+            text = text.replace(safe, " ")
         for sys_path in self.SYSTEM_CRITICAL_PATHS:
-            if sys_path in path or sys_path in content:
+            if re.search(re.escape(sys_path) + r"(?=$|[\\/\s\"';:|&>)])", text):
                 return True
+        return False
+    
+    def _is_read_only_command(self, content: str) -> bool:
+        """Heuristic: every segment of the command starts with a read-only verb and nothing is written."""
+        lowered = content.lower()
+        cleaned = re.sub(r"\d?>&\d", "", lowered)
+        for safe in self.SAFE_DEVICE_PATHS:
+            cleaned = cleaned.replace(safe, "")
+        if re.search(r">", cleaned) or re.search(r"-delete\b|-exec\b|\bsed\s+-i", cleaned):
+            return False
+        segments = [seg.strip() for seg in re.split(r"&&|\|\||[;|]", lowered) if seg.strip()]
+        if not segments:
+            return False
+        for seg in segments:
+            words = seg.split()
+            verb = words[0]
+            if verb == "sudo" and len(words) > 1:
+                verb = words[1]
+            if os.path.basename(verb) not in self.READ_ONLY_VERBS:
+                return False
+        return True
+    
+    def _is_system_critical_path(self, details: Dict) -> bool:
+        """Check if action writes to / modifies system-critical paths"""
+        path = str(details.get("path", ""))
+        content = str(details.get("content", ""))
         
+        if path and self._references_critical_path(path):
+            return True
+        # File/edit actions carry file *contents* in 'content'; only commands are checked by content
+        if not path and content and self._references_critical_path(content) and not self._is_read_only_command(content):
+            return True
         return False
     
     def _is_irreversible_action(self, action_type: str, details: Dict) -> bool:
         """Check if action is potentially irreversible"""
-        content = str(details.get("content", "")).lower()
-        
-        for pattern in self.IRREVERSIBLE_PATTERNS:
-            if pattern.lower() in content:
-                return True
-        
-        return False
+        return self._match_irreversible(str(details.get("content", ""))) is not None
     
     def _evaluate_irreversible_concern(
         self,

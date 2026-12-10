@@ -1,6 +1,5 @@
 import os
 import base64
-import re
 import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -17,11 +16,8 @@ try:
 except ImportError:
     BS4_AVAILABLE = False
 
-try:
-    from PIL import Image
-    PIL_AVAILABLE = True
-except ImportError:
-    PIL_AVAILABLE = False
+import importlib.util
+PIL_AVAILABLE = importlib.util.find_spec("PIL") is not None
 
 try:
     from ddgs import DDGS

@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 import time
 from io import BytesIO
 from typing import Dict, Optional
@@ -61,7 +62,7 @@ class GUIAutomationBridge:
         if not self.is_available_flag:
             return None
         try:
-            screenshot = pyautogui.screenshot()
+            screenshot = pyautogui.screenshot().convert('RGB')
             buffer = BytesIO()
             screenshot.save(buffer, format='PNG')
             return base64.b64encode(buffer.getvalue()).decode('utf-8')
@@ -206,11 +207,11 @@ INSTRUCTIONS:
             ])
             
             result_text = response.text.strip()
-            if "```json" in result_text:
-                result_text = result_text.split("```json")[1].split("```")[0].strip()
-            elif "```" in result_text:
-                result_text = result_text.split("```")[0].strip()
-                
+            # Strip optional ```json / ``` fences; the JSON object is located below regardless
+            fenced = re.search(r"```(?:json)?\s*(.*?)```", result_text, re.DOTALL)
+            if fenced:
+                result_text = fenced.group(1).strip()
+
             start = result_text.find('{')
             end = result_text.rfind('}') + 1
             

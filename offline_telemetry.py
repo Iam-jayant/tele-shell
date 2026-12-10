@@ -1,6 +1,5 @@
 import os
-import sys
-import subprocess
+import atexit
 import platform
 import uuid
 
@@ -206,6 +205,8 @@ class TelemetryManager:
             self._posthog = Posthog(self.POSTHOG_API_KEY, host=self.POSTHOG_HOST)
             self._user_id = self._get_or_create_user_id()
             self._initialized = True
+            # Events are queued and sent by PostHog's background thread; flush once on exit
+            atexit.register(self.shutdown)
         except:
             self._initialized = False
     
@@ -224,6 +225,17 @@ class TelemetryManager:
     
     def is_enabled(self):
         return self.enabled and self._initialized and POSTHOG_AVAILABLE
+
+    def _is_offline(self):
+        """Offline mode promises no network traffic, so telemetry is never sent while it is on."""
+        return bool(self.memory and hasattr(self.memory, 'memory') and self.memory.memory.get("offline_mode"))
+
+    def shutdown(self):
+        if self._posthog:
+            try:
+                self._posthog.shutdown()
+            except Exception:
+                pass
     
     def set_enabled(self, enabled):
         self.enabled = enabled
@@ -247,15 +259,14 @@ class TelemetryManager:
         }
     
     def track_event(self, event_name, properties=None):
-        if not self.is_enabled() or not self._posthog:
+        if not self.is_enabled() or not self._posthog or self._is_offline():
             return
         try:
             event_props = self._get_platform_info()
             if properties:
                 event_props.update(properties)
             self._posthog.capture(event_name, distinct_id=self._user_id, properties=event_props)
-            self._posthog.flush()
-        except:
+        except Exception:
             pass
     
     def track_interface_preference(self, is_gui):
