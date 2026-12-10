@@ -6,6 +6,9 @@ import uuid
 import os
 import base64
 import hashlib
+import hmac
+import secrets
+import time
 from typing import Dict, Optional, List, Tuple
 
 from colorama import Fore, Style
@@ -23,12 +26,28 @@ P2P_ENCRYPT_FILE = ".teleshell_p2p_encrypt"
 MAX_FILE_SIZE = 100 * 1024 * 1024
 
 CHUNK_SIZE = 65536
+MAX_LINE_BYTES = 4 * 1024 * 1024          # one framed protocol message (a file chunk is ~88 KB)
+AUTH_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I to avoid typos
+BAN_DURATION_SECONDS = 300
+# Messages the host may send unencrypted, because they are sent when the handshake itself fails
+PLAINTEXT_ERROR_TYPES = {"auth_failed", "encryption_error"}
+
+
+def generate_auth_code() -> str:
+    """8-character code like 'K7QM-3XRP' from a CSPRNG (~40 bits of entropy)."""
+    raw = ''.join(secrets.choice(AUTH_CODE_ALPHABET) for _ in range(8))
+    return f"{raw[:4]}-{raw[4:]}"
+
+
+def normalize_auth_code(code: str) -> str:
+    return ''.join(ch for ch in str(code or '').upper() if ch.isalnum())
 
 
 class P2PTerminalSharing:
     """Multi-client terminal sharing via TCP sockets with E2E encryption"""
     
     DEFAULT_PORT = 5757
+    BIND_HOST = '0.0.0.0'  # all interfaces, so LAN/ngrok helpers can reach the host
     
     def __init__(self):
         self.share_code = None
@@ -59,7 +78,9 @@ class P2PTerminalSharing:
         self.auth_enabled = True
         self.failed_auth_attempts = {}
         self.max_failed_attempts = 3
-        self.banned_ips = set()
+        self.banned_ips = {}  # ip -> ban expiry (unix time)
+        self.send_lock = threading.Lock()
+        self._recv_buffer = b""
         
         self._load_encryption_state()
     
@@ -103,7 +124,7 @@ class P2PTerminalSharing:
             iterations=100000,
         )
         key = base64.urlsafe_b64encode(kdf.derive(password.encode()))
-        key_display = f'password:{password[:8]}...' if len(password) > 8 else f'password:{password}'
+        key_display = 'password-derived'
         return key, key_display
     
     def show_encryption_status(self):
@@ -187,41 +208,63 @@ class P2PTerminalSharing:
         print(f"{Fore.YELLOW}Share same password with others to connect.{Style.RESET_ALL}")
         return True
     
-    def _encrypt(self, data: str) -> str:
-        if not self.encryption_enabled or not self.fernet:
-            return data
+    # ------------------------------------------------------------------
+    # Wire framing. Every protocol message is one JSON line. When encryption is ON the
+    # line is {"enc": "<Fernet token>"}; Fernet is authenticated (AES-128-CBC + HMAC-SHA256),
+    # so a peer without the same key can neither read nor forge messages.
+    # ------------------------------------------------------------------
+    def _pack(self, msg: Dict, plain: bool = False) -> bytes:
+        payload = json.dumps(msg)
+        if self.encryption_enabled and self.fernet and not plain:
+            token = self.fernet.encrypt(payload.encode('utf-8')).decode('ascii')
+            payload = json.dumps({"enc": token})
+        return (payload + '\n').encode('utf-8')
+
+    def _unpack(self, line) -> Optional[Dict]:
+        """Decode one framed line. Returns None if it cannot be trusted or parsed."""
         try:
-            encrypted = self.fernet.encrypt(data.encode('utf-8'))
-            return base64.b64encode(encrypted).decode('utf-8')
-        except Exception:
-            return data
-    
-    def _decrypt(self, data: str) -> str:
-        if not self.encryption_enabled or not self.fernet:
-            return data
-        try:
-            decoded = base64.b64decode(data.encode('utf-8'))
-            decrypted = self.fernet.decrypt(decoded)
-            return decrypted.decode('utf-8')
-        except Exception:
-            return data
-    
-    def _encrypt_bytes(self, data: bytes) -> bytes:
-        if not self.encryption_enabled or not self.fernet:
-            return data
-        try:
-            return self.fernet.encrypt(data)
-        except Exception:
-            return data
-    
-    def _decrypt_bytes(self, data: bytes) -> bytes:
-        if not self.encryption_enabled or not self.fernet:
-            return data
-        try:
-            return self.fernet.decrypt(data)
-        except Exception:
-            return data
-    
+            if isinstance(line, bytes):
+                line = line.decode('utf-8')
+            outer = json.loads(line)
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(outer, dict):
+            return None
+        if "enc" in outer:
+            if not (self.encryption_enabled and self.fernet):
+                return None
+            try:
+                inner = self.fernet.decrypt(str(outer["enc"]).encode('ascii'))
+                msg = json.loads(inner.decode('utf-8'))
+                return msg if isinstance(msg, dict) else None
+            except Exception:
+                return None
+        if self.encryption_enabled and outer.get("type") not in PLAINTEXT_ERROR_TYPES:
+            # Refuse plaintext when encryption is on - prevents downgrade/injection
+            return None
+        return outer
+
+    def _send_json(self, sock, msg: Dict, plain: bool = False) -> bool:
+        if sock is None:
+            return False
+        data = self._pack(msg, plain=plain)
+        with self.send_lock:
+            sock.sendall(data)
+        return True
+
+    @staticmethod
+    def _recv_line(sock, buffer: bytes = b"", max_bytes: int = MAX_LINE_BYTES) -> Tuple[Optional[bytes], bytes]:
+        """Read until one full line is available. Returns (line, remaining_buffer)."""
+        while b'\n' not in buffer:
+            if len(buffer) > max_bytes:
+                raise ValueError("Message too large")
+            chunk = sock.recv(65536)
+            if not chunk:
+                return None, buffer
+            buffer += chunk
+        line, rest = buffer.split(b'\n', 1)
+        return line, rest
+
     def _load_saved_name(self) -> Optional[str]:
         try:
             if os.path.exists(P2P_NAME_FILE):
@@ -323,7 +366,7 @@ class P2PTerminalSharing:
         try:
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.socket.bind(('0.0.0.0', self.host_port))
+            self.socket.bind((self.BIND_HOST, self.host_port))
             self.socket.listen(10)
             self.socket.settimeout(1)
             
@@ -338,10 +381,9 @@ class P2PTerminalSharing:
             self.terminal_logs = []
             self.chat_messages = []
             
-            import random
-            self.auth_code = str(random.randint(1000, 9999))
+            self.auth_code = generate_auth_code()
             self.failed_auth_attempts = {}
-            self.banned_ips = set()
+            self.banned_ips = {}
             
             ai_mode_str = f"{Fore.RED}NO-AI (Direct Execute){Style.RESET_ALL}" if self.no_ai_mode else f"{Fore.GREEN}AI-Assisted{Style.RESET_ALL}"
             encrypt_str = f"{Fore.GREEN}ON{Style.RESET_ALL}" if self.encryption_enabled else f"{Fore.YELLOW}OFF{Style.RESET_ALL}"
@@ -400,72 +442,82 @@ class P2PTerminalSharing:
                 continue
             except Exception:
                 if self.running:
-                    import time
                     time.sleep(0.1)
     
-    def _handle_client(self, client_socket, addr, client_id):
-        client_socket.settimeout(0.5)
-        client_ip = addr[0]
-        
+    def _is_banned(self, ip: str) -> bool:
+        expiry = self.banned_ips.get(ip)
+        if expiry is None:
+            return False
+        if time.time() >= expiry:
+            del self.banned_ips[ip]
+            self.failed_auth_attempts.pop(ip, None)
+            return False
+        return True
+
+    def _record_failed_auth(self, client_socket, client_ip: str, reason: str, err_type: str = 'auth_failed'):
+        self.failed_auth_attempts[client_ip] = self.failed_auth_attempts.get(client_ip, 0) + 1
+        remaining = max(0, self.max_failed_attempts - self.failed_auth_attempts[client_ip])
+
+        print(f"\n{Fore.RED}{'='*50}{Style.RESET_ALL}")
+        print(f"{Fore.RED}⚠ CONNECTION REJECTED from {client_ip}: {reason}{Style.RESET_ALL}")
+        print(f"{Fore.YELLOW}Attempts remaining: {remaining}{Style.RESET_ALL}")
+        print(f"{Fore.RED}{'='*50}{Style.RESET_ALL}")
+
+        if self.failed_auth_attempts[client_ip] >= self.max_failed_attempts:
+            self.banned_ips[client_ip] = time.time() + BAN_DURATION_SECONDS
+            print(f"{Fore.RED}⚠ IP {client_ip} banned for {BAN_DURATION_SECONDS // 60} minutes{Style.RESET_ALL}")
+            self._add_log(f"[SECURITY] IP banned after {self.max_failed_attempts} failed attempts: {client_ip}", "error")
+
         try:
-            if client_ip in self.banned_ips:
+            self._send_json(client_socket, {
+                'type': err_type,
+                'message': reason,
+                'attempts_remaining': remaining
+            }, plain=True)
+        except Exception:
+            pass
+        self._add_log(f"[AUTH FAILED] {client_ip} - {reason}", "error")
+
+    def _handle_client(self, client_socket, addr, client_id):
+        client_ip = addr[0]
+        buffer = b""
+
+        try:
+            if self._is_banned(client_ip):
                 print(f"\n{Fore.RED}⚠ Blocked connection from banned IP: {client_ip}{Style.RESET_ALL}")
-                print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
                 client_socket.close()
                 return
-            
+
+            # --- Handshake: first line must be a 'hello' (encrypted when encryption is ON)
             client_socket.settimeout(30)
-            data = client_socket.recv(4096)
-            if not data:
+            line, buffer = self._recv_line(client_socket, buffer, max_bytes=64 * 1024)
+            if line is None:
                 client_socket.close()
                 return
-            
-            msg = json.loads(data.decode('utf-8').strip())
-            
+
+            msg = self._unpack(line)
+            if msg is None or msg.get('type') != 'hello':
+                if self.encryption_enabled:
+                    reason = 'Encryption key mismatch (host requires E2E encryption with the shared key)'
+                else:
+                    reason = 'Host has encryption OFF - disable encryption on your side or ask the host to enable it'
+                self._record_failed_auth(client_socket, client_ip, reason, err_type='encryption_error')
+                client_socket.close()
+                return
+
             if self.auth_enabled and self.auth_code:
-                provided_code = msg.get('auth_code', '')
-                
-                if provided_code != self.auth_code:
-                    if client_ip not in self.failed_auth_attempts:
-                        self.failed_auth_attempts[client_ip] = 0
-                    self.failed_auth_attempts[client_ip] += 1
-                    
-                    remaining = self.max_failed_attempts - self.failed_auth_attempts[client_ip]
-                    
-                    print(f"\n{Fore.RED}{'='*50}{Style.RESET_ALL}")
-                    print(f"{Fore.RED}⚠ AUTHENTICATION FAILED from {client_ip}{Style.RESET_ALL}")
-                    print(f"{Fore.YELLOW}Provided code: {provided_code or '(none)'}{Style.RESET_ALL}")
-                    print(f"{Fore.YELLOW}Attempts remaining: {max(0, remaining)}{Style.RESET_ALL}")
-                    print(f"{Fore.RED}{'='*50}{Style.RESET_ALL}")
-                    print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
-                    
-                    if self.failed_auth_attempts[client_ip] >= self.max_failed_attempts:
-                        self.banned_ips.add(client_ip)
-                        print(f"\n{Fore.RED}⚠ IP {client_ip} has been temporarily banned!{Style.RESET_ALL}")
-                        print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
-                        self._add_log(f"[SECURITY] IP banned after {self.max_failed_attempts} failed auth attempts: {client_ip}", "error")
-                    
-                    error_response = {
-                        'type': 'auth_failed',
-                        'message': 'Invalid authentication code',
-                        'attempts_remaining': max(0, remaining)
-                    }
-                    try:
-                        client_socket.send((json.dumps(error_response) + '\n').encode('utf-8'))
-                    except:
-                        pass
-                    
+                provided_code = normalize_auth_code(msg.get('auth_code', ''))
+                expected_code = normalize_auth_code(self.auth_code)
+                if not hmac.compare_digest(provided_code.encode(), expected_code.encode()):
+                    self._record_failed_auth(client_socket, client_ip, 'Invalid authentication code')
                     client_socket.close()
-                    self._add_log(f"[AUTH FAILED] {client_ip} - wrong code: {provided_code}", "error")
                     return
-                
-                if client_ip in self.failed_auth_attempts:
-                    del self.failed_auth_attempts[client_ip]
-            
-            raw_name = msg.get('name', 'Helper')
+                self.failed_auth_attempts.pop(client_ip, None)
+
+            raw_name = str(msg.get('name', 'Helper'))
             safe_name = ''.join(c for c in raw_name if c.isalnum() or c in ' -_')[:20] or 'Helper'
             unique_name = self._get_unique_name(safe_name)
-            
+
             with self.client_lock:
                 self.clients[client_id] = {
                     'socket': client_socket,
@@ -473,76 +525,70 @@ class P2PTerminalSharing:
                     'addr': addr,
                     'connected_at': datetime.datetime.now().isoformat()
                 }
-            
+
             all_users = self.get_connected_users()
-            response = {
+            self._send_to_client(client_id, {
                 'type': 'welcome',
                 'your_name': unique_name,
                 'host_name': self.host_name,
                 'client_count': len(self.clients),
                 'connected_users': all_users
-            }
-            self._send_to_client(client_id, response)
-            
+            })
+
+            enc_note = "encrypted" if self.encryption_enabled else "unencrypted"
             print(f"\n{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}✓ New connection: {unique_name} from {addr[0]} (authenticated){Style.RESET_ALL}")
+            print(f"{Fore.GREEN}✓ New connection: {unique_name} from {client_ip} (authenticated, {enc_note}){Style.RESET_ALL}")
             print(f"{Fore.CYAN}Total connected: {len(self.clients)}{Style.RESET_ALL}")
             print(f"{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
-            
+
             self._broadcast({
                 'type': 'user_joined',
                 'name': unique_name,
                 'client_count': len(self.clients),
                 'connected_users': self.get_connected_users()
             }, exclude=client_id)
-            
-            self._add_log(f"[CONNECT] {unique_name} joined from {addr[0]} (authenticated)", "system")
-            
+
+            self._add_log(f"[CONNECT] {unique_name} joined from {client_ip} (authenticated)", "system")
+
+            # --- Main receive loop
             client_socket.settimeout(0.5)
-            buffer = ""
-            
             while self.running:
                 try:
-                    data = client_socket.recv(65536)
-                    if data:
-                        buffer += data.decode('utf-8')
-                        while '\n' in buffer:
-                            line, buffer = buffer.split('\n', 1)
-                            if line.strip():
-                                try:
-                                    msg = json.loads(line)
-                                    self._handle_client_message(client_id, msg)
-                                except json.JSONDecodeError:
-                                    pass
-                    else:
-                        break
+                    line, buffer = self._recv_line(client_socket, buffer)
                 except socket.timeout:
                     continue
-                except Exception:
+                if line is None:
                     break
-            
-        except Exception as e:
+                if not line.strip():
+                    continue
+                msg = self._unpack(line)
+                if msg is None:
+                    continue
+                try:
+                    self._handle_client_message(client_id, msg)
+                except Exception as e:
+                    self._add_log(f"[ERROR] Bad message from {unique_name}: {e}", "error")
+
+        except Exception:
             pass
         finally:
             with self.client_lock:
-                if client_id in self.clients:
-                    name = self.clients[client_id]['name']
-                    del self.clients[client_id]
-                    print(f"\n{Fore.YELLOW}{name} disconnected. Total: {len(self.clients)}{Style.RESET_ALL}")
-                    print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
-                    self._broadcast({
-                        'type': 'user_left',
-                        'name': name,
-                        'client_count': len(self.clients),
-                        'connected_users': self.get_connected_users()
-                    })
-                    self._add_log(f"[DISCONNECT] {name} left", "system")
+                removed = self.clients.pop(client_id, None)
+            if removed:
+                name = removed['name']
+                print(f"\n{Fore.YELLOW}{name} disconnected. Total: {len(self.clients)}{Style.RESET_ALL}")
+                self._broadcast({
+                    'type': 'user_left',
+                    'name': name,
+                    'client_count': len(self.clients),
+                    'connected_users': self.get_connected_users()
+                })
+                self._add_log(f"[DISCONNECT] {name} left", "system")
             try:
                 client_socket.close()
             except Exception:
                 pass
-    
+
     def _handle_client_message(self, client_id: str, msg: Dict):
         with self.client_lock:
             if client_id not in self.clients:
@@ -571,7 +617,6 @@ class P2PTerminalSharing:
             self._add_log(f"[CMD REQUEST] {sender_name}: {cmd_text[:50]}", "command")
             
             print(f"{Fore.YELLOW}Type 'share approve' or 'share reject'{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "message":
             text = msg.get("text", "")
@@ -584,7 +629,6 @@ class P2PTerminalSharing:
             })
             
             print(f"\n{Fore.MAGENTA}[{timestamp}] {sender_name}: {text}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
             self._add_log(f"[MSG] {sender_name}: {text[:50]}", "chat")
             
@@ -599,13 +643,13 @@ class P2PTerminalSharing:
             self._send_to_client(client_id, {"type": "logs", "logs": self.terminal_logs[-30:]})
             
         elif msg_type == "file_start":
-            filename = msg.get("filename", "unknown")
+            filename = str(msg.get("filename", "unknown"))
             filesize = msg.get("filesize", 0)
-            file_id = msg.get("file_id", str(uuid.uuid4())[:8])
+            file_id = str(msg.get("file_id") or str(uuid.uuid4())[:8])
             target_user = msg.get("target_user", None)
             checksum = msg.get("checksum", "")
             
-            if filesize > MAX_FILE_SIZE:
+            if not isinstance(filesize, int) or filesize < 0 or filesize > MAX_FILE_SIZE:
                 self._send_to_client(client_id, {
                     "type": "file_error",
                     "file_id": file_id,
@@ -637,18 +681,18 @@ class P2PTerminalSharing:
             file_id = msg.get("file_id", "")
             chunk_data = msg.get("data", "")
             
-            if file_id in self.file_transfer_progress:
-                transfer = self.file_transfer_progress[file_id]
-                decoded = base64.b64decode(chunk_data)
-                transfer["data"] += decoded
-                transfer["received"] += len(decoded)
-                
-                progress = (transfer["received"] / transfer["filesize"]) * 100
-                print(f"\r{Fore.CYAN}Receiving: {progress:.1f}%{Style.RESET_ALL}", end="", flush=True)
+            transfer = self.file_transfer_progress.get(file_id)
+            if transfer and transfer.get("client_id") == client_id:
+                if not self._append_chunk(file_id, transfer, chunk_data):
+                    self._send_to_client(client_id, {
+                        "type": "file_error",
+                        "file_id": file_id,
+                        "error": "Transfer aborted: data exceeded declared size or was corrupt"
+                    })
                 
         elif msg_type == "file_end":
             file_id = msg.get("file_id", "")
-            if file_id in self.file_transfer_progress:
+            if file_id in self.file_transfer_progress and self.file_transfer_progress[file_id].get("client_id") == client_id:
                 transfer = self.file_transfer_progress[file_id]
                 received_checksum = hashlib.md5(transfer["data"]).hexdigest()
                 
@@ -673,7 +717,6 @@ class P2PTerminalSharing:
                     
                     print(f"\n{Fore.GREEN}File received: {transfer['filename']} ({self._format_size(transfer['received'])}){Style.RESET_ALL}")
                     print(f"{Fore.YELLOW}Type 'share accept' to save or 'share deny' to reject{Style.RESET_ALL}")
-                    print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
                     
                     self._add_log(f"[FILE] {transfer['sender']}: {transfer['filename']}", "file")
                     
@@ -700,9 +743,7 @@ class P2PTerminalSharing:
             client = self.clients[client_id]
         
         try:
-            data = json.dumps(msg) + '\n'
-            client['socket'].send(data.encode('utf-8'))
-            return True
+            return self._send_json(client['socket'], msg)
         except Exception:
             return False
     
@@ -743,16 +784,27 @@ class P2PTerminalSharing:
                 except:
                     auth_code = ""
             
-            hello_msg = json.dumps({
-                'type': 'hello', 
+            self._send_json(self.socket, {
+                'type': 'hello',
                 'name': self.my_name,
                 'auth_code': auth_code
-            }) + '\n'
-            self.socket.send(hello_msg.encode('utf-8'))
+            })
             
             self.socket.settimeout(10)
-            data = self.socket.recv(4096)
-            response = json.loads(data.decode('utf-8').strip())
+            line, self._recv_buffer = self._recv_line(self.socket, b"", max_bytes=64 * 1024)
+            if line is None:
+                self.socket.close()
+                return {"success": False, "error": "Host closed the connection"}
+            response = self._unpack(line)
+            if response is None:
+                self.socket.close()
+                if self.encryption_enabled:
+                    return {"success": False, "error": "Encryption key mismatch - use the same key as the host ('share encrypt key <key>')"}
+                return {"success": False, "error": "Host requires encryption - get the key from the host and run 'share encrypt key <key>'"}
+            
+            if response.get('type') == 'encryption_error':
+                self.socket.close()
+                return {"success": False, "error": response.get('message', 'Encryption mismatch')}
             
             if response.get('type') == 'auth_failed':
                 attempts_remaining = response.get('attempts_remaining', 0)
@@ -807,31 +859,30 @@ class P2PTerminalSharing:
             return {"success": False, "error": str(e)}
     
     def _helper_receive_loop(self):
-        import time
-        buffer = ""
+        buffer = getattr(self, '_recv_buffer', b"")
+        self._recv_buffer = b""
         while self.running:
             try:
-                data = self.socket.recv(65536)
-                if data:
-                    buffer += data.decode('utf-8')
-                    while '\n' in buffer:
-                        line, buffer = buffer.split('\n', 1)
-                        if line.strip():
-                            try:
-                                msg = json.loads(line)
-                                self._handle_host_message(msg)
-                            except json.JSONDecodeError:
-                                pass
-                else:
-                    print(f"\n{Fore.YELLOW}Disconnected from host{Style.RESET_ALL}")
-                    self.running = False
-                    self.is_connected = False
-                    break
+                line, buffer = self._recv_line(self.socket, buffer)
             except socket.timeout:
                 continue
             except Exception:
+                line = None
+            if line is None:
                 if self.running:
-                    time.sleep(0.1)
+                    print(f"\n{Fore.YELLOW}Disconnected from host{Style.RESET_ALL}")
+                self.running = False
+                self.is_connected = False
+                break
+            if not line.strip():
+                continue
+            msg = self._unpack(line)
+            if msg is None:
+                continue
+            try:
+                self._handle_host_message(msg)
+            except Exception:
+                pass
     
     def _handle_host_message(self, msg: Dict):
         msg_type = msg.get("type", "")
@@ -843,32 +894,27 @@ class P2PTerminalSharing:
             
             self.chat_messages.append({"sender": sender, "text": text, "timestamp": timestamp})
             print(f"\n{Fore.MAGENTA}[{timestamp}] {sender}: {text}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "user_joined":
             name = msg.get("name", "Someone")
             count = msg.get("client_count", 0)
             self.connected_users = msg.get("connected_users", self.connected_users)
             print(f"\n{Fore.GREEN}{name} joined. Total clients: {count}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "user_left":
             name = msg.get("name", "Someone")
             count = msg.get("client_count", 0)
             self.connected_users = msg.get("connected_users", self.connected_users)
             print(f"\n{Fore.YELLOW}{name} left. Total clients: {count}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "approved":
             print(f"\n{Fore.GREEN}Command approved!{Style.RESET_ALL}")
             result = msg.get("result", "")
             if result:
                 print(f"{Fore.WHITE}{result[:500]}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "rejected":
             print(f"\n{Fore.RED}Command rejected by host{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "logs":
             logs = msg.get("logs", [])
@@ -882,19 +928,20 @@ class P2PTerminalSharing:
                 color = self._get_log_color(log_type)
                 print(f"  {color}[{ts}] {log_text[:80]}{Style.RESET_ALL}")
             print(f"{Fore.CYAN}{'='*50}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "output":
             output = msg.get("output", "")
             timestamp = datetime.datetime.now().strftime("%H:%M:%S")
             print(f"\n{Fore.BLUE}[{timestamp}] [OUTPUT] {output}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "file_start":
-            filename = msg.get("filename", "unknown")
+            filename = str(msg.get("filename", "unknown"))
             filesize = msg.get("filesize", 0)
             sender = msg.get("original_sender", msg.get("sender", "Unknown"))
-            file_id = msg.get("file_id", str(uuid.uuid4())[:8])
+            file_id = str(msg.get("file_id") or str(uuid.uuid4())[:8])
+            if not isinstance(filesize, int) or filesize < 0 or filesize > MAX_FILE_SIZE:
+                print(f"\n{Fore.RED}Rejected incoming file '{filename}': invalid or too large size{Style.RESET_ALL}")
+                return
             
             print(f"\n{Fore.CYAN}{'='*50}{Style.RESET_ALL}")
             print(f"{Fore.CYAN}INCOMING FILE from {sender}:{Style.RESET_ALL}")
@@ -907,26 +954,25 @@ class P2PTerminalSharing:
                 "filesize": filesize,
                 "received": 0,
                 "data": b"",
-                "sender": sender
+                "sender": sender,
+                "checksum": msg.get("checksum", "")
             }
             
         elif msg_type == "file_chunk":
             file_id = msg.get("file_id", "")
             chunk_data = msg.get("data", "")
             
-            if file_id in self.file_transfer_progress:
-                transfer = self.file_transfer_progress[file_id]
-                decoded = base64.b64decode(chunk_data)
-                transfer["data"] += decoded
-                transfer["received"] += len(decoded)
-                
-                progress = (transfer["received"] / transfer["filesize"]) * 100
-                print(f"\r{Fore.CYAN}Receiving: {progress:.1f}%{Style.RESET_ALL}", end="", flush=True)
+            transfer = self.file_transfer_progress.get(file_id)
+            if transfer:
+                self._append_chunk(file_id, transfer, chunk_data)
                 
         elif msg_type == "file_end":
             file_id = msg.get("file_id", "")
             if file_id in self.file_transfer_progress:
-                transfer = self.file_transfer_progress[file_id]
+                transfer = self.file_transfer_progress.pop(file_id)
+                if transfer["checksum"] and hashlib.md5(transfer["data"]).hexdigest() != transfer["checksum"]:
+                    print(f"\n{Fore.RED}File checksum mismatch! Transfer of '{transfer['filename']}' discarded.{Style.RESET_ALL}")
+                    return
                 
                 self.pending_files.append({
                     "id": file_id,
@@ -939,19 +985,42 @@ class P2PTerminalSharing:
                 
                 print(f"\n{Fore.GREEN}File received: {transfer['filename']} ({self._format_size(transfer['received'])}){Style.RESET_ALL}")
                 print(f"{Fore.YELLOW}Type 'share accept' to save or 'share deny' to reject{Style.RESET_ALL}")
-                print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
                 
-                del self.file_transfer_progress[file_id]
+        elif msg_type == "remote_command":
+            command = msg.get("command", "")
+            sender = msg.get("from", self.host_name)
+            print(f"\n{Fore.YELLOW}{'='*50}{Style.RESET_ALL}")
+            print(f"{Fore.CYAN}{sender} suggests running this command on your machine:{Style.RESET_ALL}")
+            print(f"{Fore.WHITE}  {command}{Style.RESET_ALL}")
+            print(f"{Fore.YELLOW}It was NOT executed. Review it and run it yourself if you agree.{Style.RESET_ALL}")
+            print(f"{Fore.YELLOW}{'='*50}{Style.RESET_ALL}")
+            self._add_log(f"[CMD SUGGESTED] {sender}: {command[:50]}", "command")
                 
         elif msg_type == "file_complete":
             filename = msg.get("filename", "")
             print(f"\n{Fore.GREEN}File transfer complete: {filename}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
             
         elif msg_type == "file_error":
             error = msg.get("error", "Unknown error")
             print(f"\n{Fore.RED}File transfer error: {error}{Style.RESET_ALL}")
-            print(f"{Fore.GREEN}You >>> {Style.RESET_ALL}", end="", flush=True)
+    
+    def _append_chunk(self, file_id: str, transfer: Dict, chunk_data: str) -> bool:
+        """Append a base64 chunk; abort the transfer if it is corrupt or exceeds the declared size."""
+        try:
+            decoded = base64.b64decode(chunk_data, validate=True)
+        except Exception:
+            self.file_transfer_progress.pop(file_id, None)
+            print(f"\n{Fore.RED}Transfer of '{transfer['filename']}' aborted: corrupt data{Style.RESET_ALL}")
+            return False
+        if transfer["received"] + len(decoded) > transfer["filesize"]:
+            self.file_transfer_progress.pop(file_id, None)
+            print(f"\n{Fore.RED}Transfer of '{transfer['filename']}' aborted: more data than declared{Style.RESET_ALL}")
+            return False
+        transfer["data"] += decoded
+        transfer["received"] += len(decoded)
+        progress = (transfer["received"] / max(transfer["filesize"], 1)) * 100
+        print(f"\r{Fore.CYAN}Receiving: {progress:.1f}%{Style.RESET_ALL}", end="", flush=True)
+        return True
     
     def send_message(self, text: str) -> Dict:
         if not self.is_connected:
@@ -974,8 +1043,7 @@ class P2PTerminalSharing:
             print(f"{Fore.GREEN}[{timestamp}] You: {text}{Style.RESET_ALL}")
         else:
             try:
-                data = json.dumps(msg) + '\n'
-                self.socket.send(data.encode('utf-8'))
+                self._send_json(self.socket, msg)
                 print(f"{Fore.GREEN}[{timestamp}] You: {text}{Style.RESET_ALL}")
             except Exception:
                 return {"success": False, "error": "Failed to send"}
@@ -988,8 +1056,7 @@ class P2PTerminalSharing:
         
         try:
             msg = {"type": "command", "command": command}
-            data = json.dumps(msg) + '\n'
-            self.socket.send(data.encode('utf-8'))
+            self._send_json(self.socket, msg)
             print(f"{Fore.CYAN}Command sent, waiting for approval...{Style.RESET_ALL}")
             return {"success": True}
         except Exception as e:
@@ -1026,8 +1093,7 @@ class P2PTerminalSharing:
         else:
             try:
                 msg = {"type": "command", "command": command, "target_user": target_user}
-                data = json.dumps(msg) + '\n'
-                self.socket.send(data.encode('utf-8'))
+                self._send_json(self.socket, msg)
                 target_info = f" for {target_user}" if target_user else ""
                 print(f"{Fore.CYAN}Command sent{target_info}, waiting for approval...{Style.RESET_ALL}")
                 return {"success": True}
@@ -1103,9 +1169,8 @@ class P2PTerminalSharing:
                     "target_user": target_user,
                     "checksum": checksum
                 }
-                self.socket.send((json.dumps(start_msg) + '\n').encode('utf-8'))
+                self._send_json(self.socket, start_msg)
                 
-                import time
                 time.sleep(0.5)
                 
                 for i in range(0, len(file_data), CHUNK_SIZE):
@@ -1115,13 +1180,13 @@ class P2PTerminalSharing:
                         "file_id": file_id,
                         "data": base64.b64encode(chunk).decode('utf-8')
                     }
-                    self.socket.send((json.dumps(chunk_msg) + '\n').encode('utf-8'))
+                    self._send_json(self.socket, chunk_msg)
                     progress = min(100, ((i + CHUNK_SIZE) / file_size) * 100)
                     print(f"\r{Fore.CYAN}Sending: {progress:.1f}%{Style.RESET_ALL}", end="", flush=True)
                     time.sleep(0.01)
                 
                 end_msg = {"type": "file_end", "file_id": file_id}
-                self.socket.send((json.dumps(end_msg) + '\n').encode('utf-8'))
+                self._send_json(self.socket, end_msg)
                 
                 print(f"\n{Fore.CYAN}File sent, waiting for confirmation...{Style.RESET_ALL}")
             
@@ -1133,7 +1198,7 @@ class P2PTerminalSharing:
     def _sanitize_filename(self, filename: str) -> str:
         """
         SECURITY: Sanitize filename to prevent path traversal attacks.
-        - Removes directory traversal sequences (../, ..\)
+        - Removes directory traversal sequences (../ and ..\\)
         - Extracts only the base filename
         - Removes dangerous characters
         - Blocks reserved Windows device names
@@ -1200,12 +1265,13 @@ class P2PTerminalSharing:
             else:
                 allowed_dir = os.path.realpath(downloads_dir if not save_path else os.path.dirname(save_path) or os.getcwd())
             
-            if not real_path.startswith(allowed_dir):
-                print(f"{Fore.RED}⚠ Security: Path traversal attempt blocked!{Style.RESET_ALL}")
-                self._add_log(f"[SECURITY BLOCKED] Path traversal: {real_path}", "error")
-                return {"success": False, "error": "Security: Invalid file path detected"}
-        except Exception:
-            pass
+            inside = os.path.commonpath([real_path, allowed_dir]) == allowed_dir
+        except ValueError:
+            inside = False  # e.g. different drives on Windows
+        if not inside:
+            print(f"{Fore.RED}⚠ Security: Path traversal attempt blocked!{Style.RESET_ALL}")
+            self._add_log(f"[SECURITY BLOCKED] Path traversal: {full_path}", "error")
+            return {"success": False, "error": "Security: Invalid file path detected"}
         
         counter = 1
         base_path = full_path
@@ -1286,9 +1352,8 @@ class P2PTerminalSharing:
     
     def regenerate_auth_code(self) -> str:
         """Generate a new authentication code"""
-        import random
         old_code = self.auth_code
-        self.auth_code = str(random.randint(1000, 9999))
+        self.auth_code = generate_auth_code()
         print(f"\n{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
         print(f"{Fore.GREEN}🔐 NEW AUTHENTICATION CODE GENERATED{Style.RESET_ALL}")
         print(f"{Fore.GREEN}{'='*50}{Style.RESET_ALL}")
@@ -1321,7 +1386,7 @@ class P2PTerminalSharing:
             print(f"{Fore.GREEN}✓ All {count} IP(s) unbanned{Style.RESET_ALL}")
             self._add_log(f"[SECURITY] All IPs unbanned", "system")
         elif ip in self.banned_ips:
-            self.banned_ips.remove(ip)
+            del self.banned_ips[ip]
             if ip in self.failed_auth_attempts:
                 del self.failed_auth_attempts[ip]
             print(f"{Fore.GREEN}✓ IP {ip} unbanned{Style.RESET_ALL}")
@@ -1383,8 +1448,7 @@ class P2PTerminalSharing:
     def request_logs(self):
         if not self.is_host and self.is_connected:
             msg = {"type": "log_request"}
-            data = json.dumps(msg) + '\n'
-            self.socket.send(data.encode('utf-8'))
+            self._send_json(self.socket, msg)
             print(f"{Fore.CYAN}Requesting logs...{Style.RESET_ALL}")
     
     def get_pending_count(self) -> int:
